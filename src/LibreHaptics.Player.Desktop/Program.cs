@@ -37,7 +37,7 @@ internal static class Program
 
         if (showHelp)
         {
-            Console.WriteLine("LibreHaptics Player PC (v0.5.1)");
+            Console.WriteLine("LibreHaptics Player PC (v0.5.5)");
             Console.WriteLine("Usage: LibreHaptics [options]");
             Console.WriteLine("  --minimized   Start silently in the system tray");
             Console.WriteLine("  --headless    Run headless engine + SHM/UDP/emulator ingress without GUI");
