@@ -73,6 +73,9 @@
               <CheckBox Content="Enable 128 KB Shared Memory IPC (native PC mods / Creator)"
                         IsChecked="{Binding EnableSharedMemoryIpc}"
                         Foreground="{StaticResource LhTextPrimary}" />
+              <CheckBox Content="Auto-start Counter-Strike 2 GSI bridge (:3000) when CS2 runs"
+                        IsChecked="{Binding EnableCs2GsiBridge}"
+                        Foreground="{StaticResource LhTextPrimary}" />
               <WrapPanel Orientation="Horizontal">
                 <CheckBox Content="bHaptics Emulator (:15881)"
                           Margin="0,0,16,4"

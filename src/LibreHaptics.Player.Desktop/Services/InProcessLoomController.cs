@@ -4,6 +4,7 @@ using LibreHaptics.Loom.Lite;
 using LibreHaptics.Player.Core;
 using LibreHaptics.Player.Core.Abstractions;
 using LibreHaptics.Player.Core.Runtime;
+using LibreHaptics.Player.Core.Services.Desktop;
 #if WINDOWS_DESKTOP
 using LibreHaptics.HAL.Windows;
 using LibreHaptics.HAL.Windows.Audio;
@@ -59,6 +60,10 @@ public sealed class InProcessLoomController : ILoomRuntimeController
 
     private IAudioLoopbackCapturer? _audioCapturer;
     private DesktopAudioToHapticsRunner? _athRunner;
+    private Cs2GsiBridgeService? _cs2GsiBridge;
+    private readonly object _cs2BridgeLock = new();
+    private volatile bool _enableCs2GsiBridge = true;
+    private int _cs2GsiPort = Cs2GsiBridgeService.DefaultPort;
     private string _audioModeName = "BeatPunch360";
     private int _audioDeviceRefreshInFlight;
     private int _resetAthRateFlag;
@@ -109,6 +114,8 @@ public sealed class InProcessLoomController : ILoomRuntimeController
             _audioAutoGainControl = cfg.AudioToHapticsAutoGainControl;
             _audioModeName = string.IsNullOrWhiteSpace(cfg.AudioToHapticsMode) ? "BeatPunch360" : cfg.AudioToHapticsMode.Trim();
             _configuredBhapticsModel = cfg.BhapticsModel;
+            _enableCs2GsiBridge = cfg.EnableCs2GsiBridge;
+            _cs2GsiPort = cfg.Cs2GsiListenPort is > 0 and <= 65535 ? cfg.Cs2GsiListenPort : Cs2GsiBridgeService.DefaultPort;
 
 #if WINDOWS_DESKTOP
             _winMmScope ??= new WinMmTimerScope(1);
@@ -129,6 +136,7 @@ public sealed class InProcessLoomController : ILoomRuntimeController
                 _athRunner.Faulted += OnAthRunnerFaulted;
             }
 
+            _processWatcher.SetWatchedExecutables(DesktopKnownGameHints.BuildDefaultWatchedExecutablesMap());
             _processWatcher.Start();
             _hotkeyService.Start();
 
@@ -206,6 +214,7 @@ public sealed class InProcessLoomController : ILoomRuntimeController
 
         try { _hotkeyService.Dispose(); } catch { }
         try { _processWatcher.Dispose(); } catch { }
+        StopCs2GsiBridge();
         try { _host.Dispose(); } catch { }
 
 #if WINDOWS_DESKTOP
@@ -261,8 +270,11 @@ public sealed class InProcessLoomController : ILoomRuntimeController
                 var cfg = PlayerConfigStore.Load(_paths.ConfigDirectory, _capabilities, _paths.DefaultPacksDirectory);
                 _audioAutoGainControl = cfg.AudioToHapticsAutoGainControl;
                 _audioModeName = string.IsNullOrWhiteSpace(cfg.AudioToHapticsMode) ? "BeatPunch360" : cfg.AudioToHapticsMode.Trim();
+                _enableCs2GsiBridge = cfg.EnableCs2GsiBridge;
+                _cs2GsiPort = cfg.Cs2GsiListenPort is > 0 and <= 65535 ? cfg.Cs2GsiListenPort : Cs2GsiBridgeService.DefaultPort;
                 _host.ReloadConfig(cfg);
                 SyncBleBridges(cfg);
+                SyncCs2GsiBridgeWithActiveGame();
                 _athRunner?.UpdateSettings(LoomRuntimeHost.BuildAthSettings(cfg));
                 ClearPendingCommandNotice();
                 BroadcastImmediateStatus();
@@ -989,11 +1001,20 @@ public sealed class InProcessLoomController : ILoomRuntimeController
     private void OnTrackedGameDetected(string gameId)
     {
         _host.ApplyActiveGameId(gameId);
+        if (Cs2GsiBridgeService.IsCs2GameId(gameId) && _enableCs2GsiBridge)
+        {
+            StartCs2GsiBridgeIfNeeded();
+        }
         BroadcastImmediateStatus();
     }
 
     private void OnTrackedGameExited(string gameId)
     {
+        if (Cs2GsiBridgeService.IsCs2GameId(gameId))
+        {
+            StopCs2GsiBridge();
+        }
+
         bool manualKillSwitchLocked = _host.Engine?.Safety.IsKillSwitchActive ?? false;
         if (!manualKillSwitchLocked && (_host.Engine?.ActiveVoiceCount ?? 0) > 0)
         {
@@ -1008,6 +1029,58 @@ public sealed class InProcessLoomController : ILoomRuntimeController
         }
 
         BroadcastImmediateStatus();
+    }
+
+    private void SyncCs2GsiBridgeWithActiveGame()
+    {
+        if (!_enableCs2GsiBridge)
+        {
+            StopCs2GsiBridge();
+            return;
+        }
+
+        if (Cs2GsiBridgeService.IsCs2GameId(_processWatcher.ActiveGameId))
+        {
+            StartCs2GsiBridgeIfNeeded();
+        }
+    }
+
+    private void StartCs2GsiBridgeIfNeeded()
+    {
+        var engine = _host.Engine;
+        if (engine == null || _stopped || _disposed)
+            return;
+
+        lock (_cs2BridgeLock)
+        {
+            if (_cs2GsiBridge != null && _cs2GsiBridge.IsRunning)
+                return;
+
+            _cs2GsiBridge?.Dispose();
+            var bridge = new Cs2GsiBridgeService(engine);
+            int? portOverride = _cs2GsiPort != Cs2GsiBridgeService.DefaultPort ? _cs2GsiPort : null;
+            if (bridge.Start(overridePort: portOverride))
+            {
+                _cs2GsiBridge = bridge;
+            }
+            else
+            {
+                bridge.Dispose();
+                _cs2GsiBridge = null;
+            }
+        }
+    }
+
+    private void StopCs2GsiBridge()
+    {
+        Cs2GsiBridgeService? bridge;
+        lock (_cs2BridgeLock)
+        {
+            bridge = _cs2GsiBridge;
+            _cs2GsiBridge = null;
+        }
+
+        try { bridge?.Dispose(); } catch { }
     }
 
     private async Task RuntimeLoopAsync(CancellationToken ct)
@@ -1145,9 +1218,11 @@ public sealed class InProcessLoomController : ILoomRuntimeController
         bool tactLeftConn;
         byte tactLeftBat;
         bool tactLeftHasBat;
+        BhapticsDeviceModel tactLeftModel;
         bool tactRightConn;
         byte tactRightBat;
         bool tactRightHasBat;
+        BhapticsDeviceModel tactRightModel;
         bool tgConn;
         bool tgScanning;
         byte tgBat;
@@ -1171,10 +1246,12 @@ public sealed class InProcessLoomController : ILoomRuntimeController
             tactLeftConn = _tactosyLeftBridge?.IsConnected ?? false;
             tactLeftBat = _tactosyLeftBridge?.BatteryLevelPct ?? 0;
             tactLeftHasBat = _tactosyLeftBridge?.HasBatteryReading ?? false;
+            tactLeftModel = _tactosyLeftBridge?.DeviceModel ?? BhapticsDeviceModel.TactosyArmLeft;
 
             tactRightConn = _tactosyRightBridge?.IsConnected ?? false;
             tactRightBat = _tactosyRightBridge?.BatteryLevelPct ?? 0;
             tactRightHasBat = _tactosyRightBridge?.HasBatteryReading ?? false;
+            tactRightModel = _tactosyRightBridge?.DeviceModel ?? BhapticsDeviceModel.TactosyArmRight;
 
             tgConn = _trueGearBridge?.IsConnected ?? false;
             tgScanning = _trueGearBridge?.IsScanning ?? false;
@@ -1204,9 +1281,11 @@ public sealed class InProcessLoomController : ILoomRuntimeController
             TactosyLeftConnected = tactLeftConn,
             TactosyLeftBatteryPct = tactLeftBat,
             TactosyLeftHasBattery = tactLeftHasBat,
+            TactosyLeftModel = tactLeftModel,
             TactosyRightConnected = tactRightConn,
             TactosyRightBatteryPct = tactRightBat,
             TactosyRightHasBattery = tactRightHasBat,
+            TactosyRightModel = tactRightModel,
             TrueGearConnected = tgConn,
             TrueGearScanning = tgScanning,
             TrueGearBatteryPct = tgBat,

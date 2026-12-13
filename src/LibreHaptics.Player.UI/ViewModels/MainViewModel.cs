@@ -98,6 +98,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty] private bool _enableBhapticsEmulator = true;
     [ObservableProperty] private bool _enableTrueGearEmulator = true;
     [ObservableProperty] private bool _enableOwoEmulator = true;
+    [ObservableProperty] private bool _enableCs2GsiBridge = true;
 
     private static readonly int[] NormalClockHzValues = [100, 125, 200, 250, 350, 500];
     private static readonly int[] CombatClockHzValues = [125, 200, 250, 350, 500, 750, 1000];
@@ -421,6 +422,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         EnableBhapticsEmulator = cfg.EnableBhapticsEmulator;
         EnableTrueGearEmulator = cfg.EnableTrueGearEmulator;
         EnableOwoEmulator = cfg.EnableOwoEmulator;
+        EnableCs2GsiBridge = cfg.EnableCs2GsiBridge;
     }
 
     private static List<string> InferLegacyModules(PlayerConfig cfg)
@@ -897,6 +899,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         cfg.EnableBhapticsEmulator = EnableBhapticsEmulator;
         cfg.EnableTrueGearEmulator = EnableTrueGearEmulator;
         cfg.EnableOwoEmulator = EnableOwoEmulator;
+        cfg.EnableCs2GsiBridge = EnableCs2GsiBridge;
 
         AudioToHaptics.WriteToConfig(cfg);
 

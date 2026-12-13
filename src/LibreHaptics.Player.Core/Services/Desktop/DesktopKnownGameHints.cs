@@ -44,8 +44,36 @@ public static class DesktopKnownGameHints
                 SteamFolderName: null,
                 ExecutableNames: Array.Empty<string>(),
                 ModLoader: "fabric",
-                IsMinecraft: true)
+                IsMinecraft: true),
+
+            ["pc-CS2"] = new KnownDesktopGameHint(
+                GameId: "pc-CS2",
+                SteamAppId: 730,
+                SteamFolderName: "Counter-Strike Global Offensive",
+                ExecutableNames: ["cs2", "cs2.exe"],
+                ProtonSupport: "native",
+                InstallPathHints: ["steamapps/common/Counter-Strike Global Offensive"])
         };
+
+    public static IReadOnlyDictionary<string, IReadOnlyList<string>> BuildDefaultWatchedExecutablesMap()
+    {
+        var map = new Dictionary<string, IReadOnlyList<string>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var hint in HintsById.Values)
+        {
+            if (hint.ExecutableNames == null || hint.ExecutableNames.Count == 0)
+                continue;
+
+            var valid = hint.ExecutableNames
+                .Where(e => !IsGenericRuntimeProcessName(e))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            if (valid.Count > 0)
+            {
+                map[hint.GameId] = valid;
+            }
+        }
+        return map;
+    }
 
     public static bool TryGetHint(string? gameId, out KnownDesktopGameHint hint)
     {
@@ -197,6 +225,15 @@ public static class DesktopKnownGameHints
             if (exes.Count > 0)
             {
                 map[entry.Id] = exes;
+            }
+        }
+
+        // Preserve built-in desktop hints (e.g. pc-CS2) even when catalog sync is offline or filtered
+        foreach (var (gameId, defaultExes) in BuildDefaultWatchedExecutablesMap())
+        {
+            if (!map.ContainsKey(gameId))
+            {
+                map[gameId] = defaultExes;
             }
         }
 
