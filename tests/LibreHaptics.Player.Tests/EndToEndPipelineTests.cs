@@ -364,7 +364,8 @@ public sealed class EndToEndPipelineTests
             flags: LH_Flags.SuppressEms);
 
         engine.EnqueuePacket(in screenShake);
-        engine.ProcessTick(10.0);
+        // Advance past extended soft attack (~39.6 ms for sharpness = 0.25)
+        engine.ProcessTick(40.0);
 
         Assert.NotNull(mock.LastFrame);
         float shakeFront = mock.LastFrame!.Gains.Take(20).Max();
@@ -372,7 +373,7 @@ public sealed class EndToEndPipelineTests
         Assert.True(shakeFront > 0.25f, $"Expected front active on ScreenShake, got {shakeFront}");
         Assert.True(shakeBack > 0.25f, $"Expected back active on ScreenShake, got {shakeBack}");
 
-        // 2. Szeroka eksplozja z przodu (spread=1.15): silniejszy przód, ale fala wyraźnie owija się na plecy (> 35% progu TrueGear)
+        // 2. Wide front explosion (spread=1.15): stronger front, wraps noticeably onto back (> 40% floor)
         engine.StopAllVoices();
         var wideExplosion = LH_EventPacket.CreateKinetic(
             position: new Vector3(0.25f, 0.0f, 0.60f),
@@ -386,7 +387,8 @@ public sealed class EndToEndPipelineTests
             flags: LH_Flags.SuppressEms | LH_Flags.BypassLimiter);
 
         engine.EnqueuePacket(in wideExplosion);
-        engine.ProcessTick(10.0);
+        // Advance past extended soft attack (~29.9 ms for sharpness = 0.35)
+        engine.ProcessTick(30.0);
 
         float expFront = mock.LastFrame.Gains.Take(20).Max();
         float expBack = mock.LastFrame.Gains.Skip(20).Take(20).Max();

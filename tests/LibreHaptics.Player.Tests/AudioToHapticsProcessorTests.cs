@@ -332,7 +332,8 @@ public sealed class AudioToHapticsProcessorTests
             mockHi.Initialize();
             engineHi.RegisterBridge(mockHi);
             for (int i = 0; i < crispCount; i++) engineHi.EnqueuePacket(in packets[i]);
-            engineHi.ProcessTick(5.0);
+            // Sample at 2.0 ms to capture the crisp hi-hat transient peak before convex exponential decay
+            engineHi.ProcessTick(2.0);
 
             float upperMotors = Enumerable.Range(0, 40).Where(i => topology[i].PositionTcs.Y >= 0.40f).Max(i => mockHi.LastFrame!.Gains[i]);
             float lowerMotors = Enumerable.Range(0, 40).Where(i => topology[i].PositionTcs.Y <= -0.40f).Max(i => mockHi.LastFrame!.Gains[i]);

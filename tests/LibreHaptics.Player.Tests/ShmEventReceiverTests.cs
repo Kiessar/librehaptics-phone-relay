@@ -288,7 +288,7 @@ public sealed class ShmEventReceiverTests : IDisposable
         LH_DeviceTelemetry hostTel = ReadHostTelemetry(host.ShmChannelName);
         Assert.Equal(0x05u, hostTel.active_hardware_mask);
         Assert.Equal((byte)64, hostTel.battery_charge_pct);
-        Assert.Equal((byte)60, hostTel.active_actuator_count);
+        Assert.Equal((byte)80, hostTel.active_actuator_count);
     }
 
     [Fact]

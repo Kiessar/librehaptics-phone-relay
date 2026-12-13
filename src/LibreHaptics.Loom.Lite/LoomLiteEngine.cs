@@ -1,11 +1,14 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Globalization;
 using System.Numerics;
 using LibreHaptics.Common.ABI;
 using LibreHaptics.Core.LHFX.Compiler;
 using LibreHaptics.HAL;
+using LibreHaptics.Loom.Ballistics;
 using LibreHaptics.Loom.Envelopes;
 using LibreHaptics.Loom.HVBAP;
+using LibreHaptics.Loom.Waveforms;
 
 namespace LibreHaptics.Loom.Lite;
 
@@ -56,6 +59,7 @@ public sealed class LoomLiteEngine : IDisposable
     public const int MaxPolyphonyPerBus = 16;
     public const int MaxPacketHistoryEntries = 200;
     public const float MinEffectiveGridSpreadRadius = 0.55f;
+    public const double MaxTargetDisplayHorizonMs = 500.0;
 
     private sealed class ActiveVoice
     {
@@ -70,6 +74,7 @@ public sealed class LoomLiteEngine : IDisposable
         public float ReleaseMs;
         public EnvelopeCurveType CurveType;
         public bool IsSustained;
+        public uint VoiceSeed;
         public EmsFrameParameters? EmsOverride;
 
         // Cache H-VBAP per (głos, topologia) — eliminuje przeliczanie statycznej geometrii co tick
@@ -98,12 +103,17 @@ public sealed class LoomLiteEngine : IDisposable
         public float[] Gains = new float[64];
         public int Count;
         public EmsFrameParameters? Ems;
+        public VibroFrameHints VibroHints;
         public bool HasActiveEmsCandidate;
     }
 
     private readonly List<ActiveVoice> _voices = new(32);
     private readonly ConcurrentQueue<(LH_EventPacket Packet, EmsFrameParameters? Ems, double StartDelayMs, string? SourceKey, VoiceEnvelopeOverride? Envelope)> _pendingEvents = new();
     private readonly List<IHardwareBridge> _bridges = new();
+    private readonly ConcurrentDictionary<IHardwareBridge, ActuatorLatencyProfile> _bridgeLatencyProfiles = new();
+    private readonly ConcurrentDictionary<IHardwareBridge, float> _bridgeMaxModulationHz = new();
+    private readonly Func<ulong> _monotonicClockNsProvider;
+    private uint _voiceSeedCounter;
     private volatile IHardwareBridge[] _bridgesSnapshot = Array.Empty<IHardwareBridge>();
     private readonly RawHistorySlot[] _historyRing = new RawHistorySlot[MaxPacketHistoryEntries];
     private int _historyWriteIndex;
@@ -215,16 +225,30 @@ public sealed class LoomLiteEngine : IDisposable
     public LoomLiteEngine(
         AdaptiveLoomClock? clock = null,
         SafetyGuard? safety = null,
-        LhfxAssetRegistry? assets = null)
+        LhfxAssetRegistry? assets = null,
+        Func<ulong>? monotonicClockNsProvider = null)
     {
         Clock = clock ?? new AdaptiveLoomClock();
         Safety = safety ?? new SafetyGuard();
         Assets = assets ?? new LhfxAssetRegistry();
+        _monotonicClockNsProvider = monotonicClockNsProvider ?? DefaultMonotonicClockNs;
     }
+
+    private static ulong DefaultMonotonicClockNs()
+    {
+        long ts = Math.Max(0L, Stopwatch.GetTimestamp());
+        long freq = Math.Max(1L, Stopwatch.Frequency);
+        return (ulong)((UInt128)ts * (UInt128)1_000_000_000UL / (UInt128)freq);
+    }
+
+    private static float SanitizeMaxTextureModulationHz(float maxHz)
+        => float.IsFinite(maxHz) && maxHz > 0f ? Math.Clamp(maxHz, 0f, 1000f) : 0f;
 
     public void RegisterBridge(IHardwareBridge bridge)
     {
         ArgumentNullException.ThrowIfNull(bridge);
+        _bridgeLatencyProfiles[bridge] = bridge.GetLatencyProfile();
+        _bridgeMaxModulationHz[bridge] = SanitizeMaxTextureModulationHz(bridge.MaxTextureModulationHz);
         lock (_bridgeLock)
         {
             if (!_bridges.Contains(bridge))
@@ -238,6 +262,8 @@ public sealed class LoomLiteEngine : IDisposable
 
     public void UnregisterBridge(IHardwareBridge bridge)
     {
+        _bridgeLatencyProfiles.TryRemove(bridge, out _);
+        _bridgeMaxModulationHz.TryRemove(bridge, out _);
         lock (_bridgeLock)
         {
             if (_bridges.Remove(bridge))
@@ -246,6 +272,16 @@ public sealed class LoomLiteEngine : IDisposable
             }
         }
         Safety.UnregisterBridge(bridge);
+    }
+
+    /// <summary>
+    /// Returns the cached <see cref="ActuatorLatencyProfile"/> queried during bridge registration
+    /// for runtime capability inspection and telemetry without coupling Loom DSP to hardware specifics.
+    /// </summary>
+    public bool TryGetBridgeLatencyProfile(IHardwareBridge bridge, out ActuatorLatencyProfile profile)
+    {
+        ArgumentNullException.ThrowIfNull(bridge);
+        return _bridgeLatencyProfiles.TryGetValue(bridge, out profile);
     }
 
     /// <summary>
@@ -279,12 +315,14 @@ public sealed class LoomLiteEngine : IDisposable
     {
         if (_disposed) return false;
 
-        if (packet.payload_type is not (LH_PayloadType.Parametric or LH_PayloadType.PcmStream or LH_PayloadType.Legacy))
+        // Player Lite executes Parametric and Legacy payloads only; PcmStream (Track B PCM) is safely ignored
+        // so raw uint pcm_offset bytes are never misinterpreted as float energy.
+        if (packet.payload_type is not (LH_PayloadType.Parametric or LH_PayloadType.Legacy))
         {
             return false;
         }
 
-        // ABI v1.1+: StopByHash zatrzymuje istniejące głosy o tym effect_hash bez uruchamiania nowego głosu ani .lhfx
+        // ABI v1.1+: StopByHash stops existing voices for this effect_hash without spawning a new voice or .lhfx asset.
         if ((packet.flags & LH_Flags.StopByHash) != 0)
         {
             if (packet.effect_hash != 0u)
@@ -294,7 +332,64 @@ public sealed class LoomLiteEngine : IDisposable
             return false;
         }
 
-        double clampedDelay = Math.Max(0.0, startDelayMs);
+        double safeStartDelayMs = double.IsFinite(startDelayMs) ? Math.Max(0.0, startDelayMs) : 0.0;
+        double targetDelayMs = ComputeTargetDisplayDelayMs(packet.target_display_time_ns);
+        double totalDelayMs = safeStartDelayMs + targetDelayMs;
+
+        // Inspect C.2 Trajectory BEFORE .lhfx lookup and SanitizePacket so negative exit_dir components remain intact.
+        if ((packet.flags & LH_Flags.Penetration) != 0)
+        {
+            if (BallisticTrajectorySolver.IsValidBallisticTrajectoryPacket(in packet))
+            {
+                var trajectory = BallisticTrajectorySolver.SynthesizeTrajectory(in packet);
+                var entryPacket = trajectory.Entry.Packet;
+                var secondaryPacket = trajectory.Secondary.Packet;
+                EnqueueRawPacket(
+                    in entryPacket,
+                    emsOverride,
+                    totalDelayMs + trajectory.Entry.StartDelayMs,
+                    sourceKey,
+                    envelopeOverride);
+                EnqueueRawPacket(
+                    in secondaryPacket,
+                    emsOverride,
+                    totalDelayMs + trajectory.Secondary.StartDelayMs,
+                    sourceKey,
+                    envelopeOverride);
+                return false;
+            }
+
+            // Backward compatibility: strip Penetration on legacy C.1 packets and continue standard C.1 playback.
+            LH_EventPacket legacyPacket = packet;
+            legacyPacket.flags &= ~LH_Flags.Penetration;
+            return EnqueueParametricOrLegacyCore(in legacyPacket, emsOverride, totalDelayMs, sourceKey, envelopeOverride);
+        }
+
+        return EnqueueParametricOrLegacyCore(in packet, emsOverride, totalDelayMs, sourceKey, envelopeOverride);
+    }
+
+    private double ComputeTargetDisplayDelayMs(ulong targetDisplayTimeNs)
+    {
+        if (targetDisplayTimeNs == 0)
+            return 0.0;
+
+        ulong nowNs = _monotonicClockNsProvider();
+        if (targetDisplayTimeNs <= nowNs)
+            return 0.0;
+
+        double deltaMs = (targetDisplayTimeNs - nowNs) / 1_000_000.0;
+        return double.IsFinite(deltaMs) && deltaMs <= MaxTargetDisplayHorizonMs
+            ? deltaMs
+            : 0.0;
+    }
+
+    private bool EnqueueParametricOrLegacyCore(
+        in LH_EventPacket packet,
+        EmsFrameParameters? emsOverride,
+        double clampedDelay,
+        string? sourceKey,
+        VoiceEnvelopeOverride? envelopeOverride)
+    {
         if (packet.payload_type == LH_PayloadType.Parametric && packet.effect_hash != 0u)
         {
             var overrideAsset = Assets.TryResolveByHash(packet.effect_hash);
@@ -360,7 +455,7 @@ public sealed class LoomLiteEngine : IDisposable
 
         string? normalizedKey = string.IsNullOrWhiteSpace(sourceKey) ? null : sourceKey.Trim();
         Safety.NotifyPacketReceived();
-        if (safeDelay <= 0.0)
+        if (safeDelay <= 0.0 && Mixer.GetBusGain(sanitized.bus_id) > 0f)
         {
             Mixer.NotifyPacket(sanitized.bus_id, sanitized.energy);
         }
@@ -794,11 +889,14 @@ public sealed class LoomLiteEngine : IDisposable
                             continue; // Nadal oczekuje na swój czas startu
                         }
 
-                        // Głos właśnie wszedł w fazę aktywną — odśwież watchdog i sidechain ducking
+                        // Voice just entered active phase: refresh watchdog and sidechain ducking
                         voice.AgeMs = -voice.DelayRemainingMs;
                         voice.DelayRemainingMs = 0.0;
                         Safety.NotifyPacketReceived();
-                        Mixer.NotifyPacket(voice.Packet.bus_id, voice.Packet.energy);
+                        if (Mixer.GetBusGain(voice.Packet.bus_id) > 0f)
+                        {
+                            Mixer.NotifyPacket(voice.Packet.bus_id, voice.Packet.energy);
+                        }
                     }
                     else
                     {
@@ -845,6 +943,21 @@ public sealed class LoomLiteEngine : IDisposable
                     bool hasExplicitEmsOverride = false;
                     bool bridgeSupportsEms = (bridge.Modalities & SupportedModalities.EMS) != 0;
                     bool isHybridVibroEms = bridgeSupportsEms && (bridge.Modalities & SupportedModalities.Vibration) != 0;
+                    float bridgeMaxModHz = _bridgeMaxModulationHz.TryGetValue(bridge, out float cachedModHz)
+                        ? cachedModHz
+                        : SanitizeMaxTextureModulationHz(bridge.MaxTextureModulationHz);
+
+                    // Aggregate vibration metadata across all non-zero vibration voices active on this bridge.
+                    // Rule: ActiveBraking is true if any active vibration voice requests it; PeakSharpness is the max
+                    // sharpness across active voices; DominantFreqHz, DominantWaveShape, and DominantFreqGlideHz
+                    // come from the highest-energy vibration voice.
+                    bool anyVibroVoice = false;
+                    bool hintActiveBraking = false;
+                    float hintPeakSharpness = 0f;
+                    float hintDominantFreqHz = 0f;
+                    LH_WaveShape hintDominantWaveShape = LH_WaveShape.Sine;
+                    float hintDominantFreqGlideHz = 0f;
+                    float maxVoiceVibroEnergy = 0f;
 
                     for (int v = 0; v < _voices.Count; v++)
                     {
@@ -864,23 +977,69 @@ public sealed class LoomLiteEngine : IDisposable
                             voice.Packet.energy * adsr,
                             voice.Packet.flags);
 
-                        // Odrzucenie wyciszonych fal PRZED H-VBAP / odczytem cache
+                        // Cull silent waves BEFORE H-VBAP / cache lookup
                         if (effectiveEnergy < LoomMixer.CullThreshold)
                         {
                             CulledWaveCount++;
                             continue;
                         }
 
-                        // Cache wag H-VBAP per (głos, topologia) — statyczna geometria liczona tylko raz
+                        // Cache H-VBAP weights per (voice, topology) — static geometry evaluated once
                         ReadOnlySpan<float> voiceGains = GetOrEvaluateVoiceSpatialGains(
                             voice,
                             topology,
                             actuatorCount,
                             isHybridVibroEms);
 
+                        float textureMul = bridgeMaxModHz > 0f
+                            ? WaveTextureModulator.EvaluateMultiplier(
+                                voice.Packet.wave_shape,
+                                voice.Packet.base_freq_hz,
+                                voice.Packet.freq_glide_hz,
+                                (float)voice.AgeMs,
+                                (float)voice.TotalDurationMs,
+                                voice.AttackMs,
+                                bridgeMaxModHz,
+                                voice.VoiceSeed)
+                            : 1.0f;
+
+                        float voiceVibroPeak = 0f;
                         for (int a = 0; a < actuatorCount; a++)
                         {
-                            gains[a] += voiceGains[a] * effectiveEnergy;
+                            bool isEms = topology[a].IsEms;
+                            float channelMul = isEms ? 1.0f : textureMul;
+                            float contribution = voiceGains[a] * effectiveEnergy * channelMul;
+                            gains[a] += contribution;
+                            if (!isEms && voiceGains[a] > voiceVibroPeak)
+                            {
+                                voiceVibroPeak = voiceGains[a];
+                            }
+                        }
+
+                        if (voiceVibroPeak > 0f)
+                        {
+                            anyVibroVoice = true;
+                            if ((voice.Packet.flags & LH_Flags.ActiveBraking) != 0)
+                                hintActiveBraking = true;
+
+                            float safeSharpness = float.IsFinite(voice.Packet.attack_sharpness)
+                                ? Math.Clamp(voice.Packet.attack_sharpness, 0f, 1f)
+                                : 0.5f;
+                            if (safeSharpness > hintPeakSharpness)
+                                hintPeakSharpness = safeSharpness;
+
+                            float weightedVibroEnergy = effectiveEnergy * voiceVibroPeak;
+                            if (weightedVibroEnergy > maxVoiceVibroEnergy)
+                            {
+                                maxVoiceVibroEnergy = weightedVibroEnergy;
+                                hintDominantFreqHz = float.IsFinite(voice.Packet.base_freq_hz)
+                                    ? Math.Clamp(voice.Packet.base_freq_hz, 0f, 1000f)
+                                    : 0f;
+                                hintDominantWaveShape = voice.Packet.wave_shape;
+                                hintDominantFreqGlideHz = float.IsFinite(voice.Packet.freq_glide_hz)
+                                    ? Math.Clamp(voice.Packet.freq_glide_hz, -1000f, 1000f)
+                                    : 0f;
+                            }
                         }
 
                         if (bridgeSupportsEms)
@@ -905,12 +1064,20 @@ public sealed class LoomLiteEngine : IDisposable
                         }
                     }
 
-                    // 4. Flesh EQ (bez przedwczesnego przycinania do 1.0 — saturację wykonuje limiter tanh)
+                    // 4. Flesh EQ (without premature clamping to 1.0 — soft-clipper handles saturation)
                     FleshEqualizerLite.ApplyFleshEq(topology, gains, clampToUnit: false);
 
-                    // 5. Nieliniowy limiter nasycenia tanh (płynnie saturuje silne wybuchy/strzały w [0..1])
+                    // 5. C1 knee soft-clipper (linear up to 0.80, smooth saturation below 1.0 above knee)
                     LoomMixer.ApplySoftClip(gains);
 
+                    slot.VibroHints = anyVibroVoice
+                        ? new VibroFrameHints(
+                            hintActiveBraking,
+                            hintPeakSharpness,
+                            hintDominantFreqHz,
+                            hintDominantWaveShape,
+                            hintDominantFreqGlideHz)
+                        : VibroFrameHints.Default;
                     slot.Ems = frameEms;
                     bool bridgeActiveEms = false;
                     if (frameEms is { Enabled: true } candidateEms)
@@ -928,7 +1095,7 @@ public sealed class LoomLiteEngine : IDisposable
                         anyBridgeHasActiveEms = true;
                 }
 
-                // 6. SafetyGuard — krok czasowy (Watchdog + Anti-Tetanus) dokładnie RAZ na tick
+                // 6. SafetyGuard — advance time clocks (Watchdog + Anti-Tetanus) exactly ONCE per tick
                 bool tickSafe = Safety.AdvanceTick(elapsedMs, hasSustainedVoices, anyBridgeHasActiveEms);
 
                 for (int s = 0; s < submissionCount; s++)
@@ -939,6 +1106,7 @@ public sealed class LoomLiteEngine : IDisposable
                     {
                         gainsSpan.Clear();
                         slot.Ems = EmsFrameParameters.Disabled;
+                        slot.VibroHints = VibroFrameHints.Default;
                     }
                     else
                     {
@@ -948,6 +1116,7 @@ public sealed class LoomLiteEngine : IDisposable
                         if (!safeToSend)
                         {
                             gainsSpan.Clear();
+                            slot.VibroHints = VibroFrameHints.Default;
                         }
                     }
 
@@ -958,11 +1127,11 @@ public sealed class LoomLiteEngine : IDisposable
                 }
             }
 
-            // 7. Wysyłka do mostków HAL POZA lock (_dspLock), aby I/O sieciowe nigdy nie blokowało API silnika
+            // 7. Submit frames to HAL bridges OUTSIDE lock (_dspLock) so transport I/O never blocks engine API
             for (int s = 0; s < submissionCount; s++)
             {
                 var slot = _submissionSlots[s];
-                slot.Bridge?.SubmitFrame(slot.Gains.AsSpan(0, slot.Count), slot.Ems);
+                slot.Bridge?.SubmitFrame(slot.Gains.AsSpan(0, slot.Count), slot.Ems, in slot.VibroHints);
                 slot.Bridge = null;
                 slot.Topology = null;
             }
@@ -1150,10 +1319,68 @@ public sealed class LoomLiteEngine : IDisposable
     }
 
     /// <summary>
-    /// Oblicza rozkład przestrzenny H-VBAP w buforze pojedynczego głosu z obsługą:
-    /// 1) Lateral Flank Spanning dla trafień bocznych torsu (<c>|X| &gt; 0.70 &amp;&amp; |Z| &lt; 0.45</c>),
-    /// 2) rzutowania czystych punktów z cylindra TCS (<c>0.45 &lt;= |Z| &lt; 0.90</c>) na płaskie matryce <c>Z = ±1.0</c>,
-    /// 3) routingu strefowego EMS i fallbacku najbliższych aktuatorów (<see cref="ApplyZoneAndNearestFallback"/>).
+    /// Computes an adaptive minimum H-VBAP spread radius tailored to the actuator grid geometry
+    /// so dense 4x5 vests retain crisp spatial selectivity while sparser grids (2x4, OWO) avoid equator dead zones.
+    /// </summary>
+    public static float ComputeMinSpreadForTopology(IReadOnlyList<ActuatorDefinition> topology)
+    {
+        if (topology == null || topology.Count == 0)
+            return MinEffectiveGridSpreadRadius;
+
+        int frontTorsoCount = 0;
+        int backTorsoCount = 0;
+        int headCount = 0;
+        int armCount = 0;
+        bool hasAnyVibro = false;
+
+        for (int i = 0; i < topology.Count; i++)
+        {
+            var act = topology[i];
+            if (!act.IsEms) hasAnyVibro = true;
+            switch (act.Zone)
+            {
+                case LH_ZoneHint.Torso:
+                    if (act.IsFront) frontTorsoCount++;
+                    else backTorsoCount++;
+                    break;
+                case LH_ZoneHint.Head:
+                    headCount++;
+                    break;
+                case LH_ZoneHint.ArmLeft:
+                case LH_ZoneHint.ArmRight:
+                case LH_ZoneHint.HandLeft:
+                case LH_ZoneHint.HandRight:
+                    armCount++;
+                    break;
+            }
+        }
+
+        int torsoCount = frontTorsoCount + backTorsoCount;
+
+        // Head-only accessory (e.g. bHaptics Tactal: 6 motors, dx = 0.24)
+        if (torsoCount == 0 && headCount > 0 && armCount == 0)
+            return 0.28f;
+
+        // Arm-only accessory (e.g. bHaptics Tactosy / Tactosy2: dy = 0.10)
+        if (torsoCount == 0 && armCount > 0 && headCount == 0)
+            return 0.16f;
+
+        // Dense 4x5 torso grid (e.g. TrueGear / bHaptics X40: dx = 0.50, dy = 0.40)
+        if (frontTorsoCount >= 16)
+            return 0.42f;
+
+        // Sparse 2x4 torso grid (e.g. TactSuit X16 / DIY16: dx = 0.50, dy = 0.90) or pure-EMS torso (OWO Skin 10)
+        if ((frontTorsoCount is >= 6 and <= 12) || (!hasAnyVibro && frontTorsoCount is >= 2 and <= 6))
+            return 0.62f;
+
+        return MinEffectiveGridSpreadRadius;
+    }
+
+    /// <summary>
+    /// Computes spatial H-VBAP distribution for a single voice buffer with:
+    /// 1) Lateral Flank Spanning for torso side hits (<c>|X| &gt; 0.70 &amp;&amp; |Z| &lt; 0.45</c>),
+    /// 2) Cylinder-to-plane projection (<c>0.45 &lt;= |Z| &lt; 0.90</c>) onto flat torso planes <c>Z = +/-1.0</c>,
+    /// 3) Zone-aware EMS routing and symmetric nearest-actuator fallback (<see cref="ApplyZoneAndNearestFallback"/>).
     /// </summary>
     private static void EvaluateSpatialGains(
         in LH_EventPacket pkt,
@@ -1165,8 +1392,8 @@ public sealed class LoomLiteEngine : IDisposable
         int count = Math.Min(topology.Count, primaryBuffer.Length);
         if (count == 0) return;
 
-        // Minimalny promień 0.55 m pokrywa odstępy siatki 4x5 (0.50 x 0.40 m) i eliminuje martwe strefy między silnikami
-        float effectiveSpread = Math.Clamp(MathF.Max(pkt.spread_radius, MinEffectiveGridSpreadRadius), MinEffectiveGridSpreadRadius, 2.50f);
+        float minSpread = ComputeMinSpreadForTopology(topology);
+        float effectiveSpread = Math.Clamp(MathF.Max(pkt.spread_radius, minSpread), minSpread, 2.50f);
         Vector3 pos = pkt.EntryPosition;
         bool hasFlatTorsoPlanes = HasFlatTorsoPlanes(topology);
 
@@ -1378,25 +1605,51 @@ public sealed class LoomLiteEngine : IDisposable
             return;
         }
 
-        // 2. Dla zdarzeń na ramieniu/dłoni/głowie/stopach lub gdy H-VBAP dał zbyt słaby zysk (< 0.55),
-        // wzmacniamy najbliższe silniki. Dla akcesoriów wyłącznie ramiennych (np. bHaptics Tactosy L/R bez torsu)
-        // kierujemy fallback WYŁĄCZNIE dla zdarzeń pasującej strony, aby trafienia w tors lub drugą rękę nie uruchamiały opaski.
+        // 2. For arm/hand/head/feet events or weak H-VBAP response (< 0.55), boost or symmetrically scale
+        // nearest actuators. Dedicated head-only (Tactal) and arm-only (Tactosy) accessories filter out
+        // packets targeting other body zones so torso/foot/opposite-arm hits never bleed onto them.
         bool hasTorsoActuators = false;
+        bool hasHeadVibro = false;
         bool hasLeftArmVibro = false;
         bool hasRightArmVibro = false;
-        float peakVibroGain = 0f;
+        bool hasAnyVibro = false;
         for (int i = 0; i < count; i++)
         {
             if (topology[i].Zone == LH_ZoneHint.Torso) hasTorsoActuators = true;
             if (!topology[i].IsEms)
             {
-                if (topology[i].Zone is LH_ZoneHint.ArmLeft or LH_ZoneHint.HandLeft) hasLeftArmVibro = true;
+                hasAnyVibro = true;
+                if (topology[i].Zone == LH_ZoneHint.Head) hasHeadVibro = true;
+                else if (topology[i].Zone is LH_ZoneHint.ArmLeft or LH_ZoneHint.HandLeft) hasLeftArmVibro = true;
                 else if (topology[i].Zone is LH_ZoneHint.ArmRight or LH_ZoneHint.HandRight) hasRightArmVibro = true;
-                if (gains[i] > peakVibroGain)
-                {
-                    peakVibroGain = gains[i];
-                }
             }
+        }
+
+        bool includeEmsInFallback = !hasAnyVibro;
+        float peakTargetGain = 0f;
+        for (int i = 0; i < count; i++)
+        {
+            if (includeEmsInFallback || !topology[i].IsEms)
+            {
+                if (gains[i] > peakTargetGain)
+                    peakTargetGain = gains[i];
+            }
+        }
+
+        if (!hasTorsoActuators && hasHeadVibro && !hasLeftArmVibro && !hasRightArmVibro)
+        {
+            if (pkt.zone_hint != LH_ZoneHint.Head)
+            {
+                gains.Clear();
+                return;
+            }
+
+            if (peakTargetGain < 0.55f)
+            {
+                Vector3 clampedHeadPos = new Vector3(Math.Clamp(pkt.EntryPosition.X, -0.60f, 0.60f), 1.35f, 1.0f);
+                BoostNearestActuators(topology, gains, count, clampedHeadPos, primaryBoost: 0.85f, secondaryBoost: 0.60f, includeEms: false);
+            }
+            return;
         }
 
         if (!hasTorsoActuators && (hasLeftArmVibro || hasRightArmVibro))
@@ -1413,7 +1666,7 @@ public sealed class LoomLiteEngine : IDisposable
                 return;
             }
 
-            if (peakVibroGain < 0.70f)
+            if (peakTargetGain < 0.70f)
             {
                 for (int i = 0; i < count; i++)
                 {
@@ -1426,68 +1679,109 @@ public sealed class LoomLiteEngine : IDisposable
             return;
         }
 
-        if (peakVibroGain >= 0.55f) return;
+        if (peakTargetGain >= 0.55f) return;
 
         Vector3 targetPos = pkt.EntryPosition;
         bool isArmOrHandPacket = pkt.zone_hint is LH_ZoneHint.ArmLeft or LH_ZoneHint.ArmRight or LH_ZoneHint.HandLeft or LH_ZoneHint.HandRight;
+        bool isOtherAnatomicalZone = isArmOrHandPacket || pkt.zone_hint is LH_ZoneHint.Head or LH_ZoneHint.Feet;
+        bool isInsideTorsoBounds = MathF.Abs(targetPos.X) <= 0.85f && MathF.Abs(targetPos.Y) <= 0.85f;
+
+        // Torso bounds safety guard: never artificially boost distant out-of-bounds torso points
+        if (!isOtherAnatomicalZone && !isInsideTorsoBounds)
+            return;
+
+        // Smooth interior peak scaling avoids a discontinuous step jump and preserves L/R symmetry
+        if (!isOtherAnatomicalZone && isInsideTorsoBounds && peakTargetGain >= 0.15f)
+        {
+            float scale = MathF.Min(0.55f / peakTargetGain, 3.7f);
+            for (int i = 0; i < count; i++)
+            {
+                if ((includeEmsInFallback || !topology[i].IsEms) && gains[i] > 0f)
+                {
+                    gains[i] = MathF.Min(1.0f, gains[i] * scale);
+                }
+            }
+            return;
+        }
+
         float clampedX = Math.Clamp(targetPos.X, -0.85f, 0.85f);
         float clampedY = isArmOrHandPacket && pkt.bus_id == LH_BusID.WeaponRecoil
             ? Math.Clamp(targetPos.Y, 0.40f, 0.85f)
             : Math.Clamp(targetPos.Y, -0.85f, 0.85f);
 
-        // Dla pakietu ramienia/dłoni na kamizelce hybrydowej (z opaskami EMS) stosujemy łagodniejszy spill
-        // na górny bark, aby próg 35% TrueGear nie wycinał równoległego pakietu odrzutu kolby na torsie.
-        float primaryBoost = (isArmOrHandPacket && isHybridVibroEms) ? 0.62f : 0.85f;
-        float secondaryBoost = (isArmOrHandPacket && isHybridVibroEms) ? 0.42f : 0.60f;
+        // Use a gentler shoulder spill for arm/hand packets on hybrid Vibro+EMS vests so the activation
+        // floor does not cut off a simultaneous shoulder-stock recoil packet on the torso.
+        float primaryBoost = !isOtherAnatomicalZone
+            ? 0.55f
+            : ((isArmOrHandPacket && isHybridVibroEms) ? 0.62f : 0.85f);
+        float secondaryBoost = !isOtherAnatomicalZone
+            ? 0.40f
+            : ((isArmOrHandPacket && isHybridVibroEms) ? 0.42f : 0.60f);
 
         bool isCenterZ = !isArmOrHandPacket && MathF.Abs(targetPos.Z) < 0.20f && HasFlatTorsoPlanes(topology);
         if (isCenterZ)
         {
-            BoostTwoNearestVibro(topology, gains, count, new Vector3(clampedX, clampedY, 1.0f), primaryBoost, secondaryBoost);
-            BoostTwoNearestVibro(topology, gains, count, new Vector3(clampedX, clampedY, -1.0f), primaryBoost, secondaryBoost);
+            BoostNearestActuators(topology, gains, count, new Vector3(clampedX, clampedY, 1.0f), primaryBoost, secondaryBoost, includeEmsInFallback);
+            BoostNearestActuators(topology, gains, count, new Vector3(clampedX, clampedY, -1.0f), primaryBoost, secondaryBoost, includeEmsInFallback);
         }
         else
         {
             var clampedTorsoPos = new Vector3(clampedX, clampedY, targetPos.Z < -0.1f ? -1.0f : 1.0f);
-            BoostTwoNearestVibro(topology, gains, count, clampedTorsoPos, primaryBoost, secondaryBoost);
+            BoostNearestActuators(topology, gains, count, clampedTorsoPos, primaryBoost, secondaryBoost, includeEmsInFallback);
         }
     }
 
-    private static void BoostTwoNearestVibro(
+    private static void BoostNearestActuators(
         IReadOnlyList<ActuatorDefinition> topology,
         Span<float> gains,
         int count,
-        Vector3 clampedTorsoPos,
+        Vector3 clampedTargetPos,
         float primaryBoost,
-        float secondaryBoost)
+        float secondaryBoost,
+        bool includeEms)
     {
-        int bestIdx1 = -1;
-        int bestIdx2 = -1;
+        const float tieTolerance = 1e-3f;
         float bestDist1 = float.MaxValue;
-        float bestDist2 = float.MaxValue;
 
         for (int i = 0; i < count; i++)
         {
-            if (topology[i].IsEms) continue;
-            float d = Vector3.Distance(clampedTorsoPos, topology[i].PositionTcs);
+            if (!includeEms && topology[i].IsEms) continue;
+            float d = Vector3.Distance(clampedTargetPos, topology[i].PositionTcs);
             if (d < bestDist1)
-            {
-                bestDist2 = bestDist1;
-                bestIdx2 = bestIdx1;
                 bestDist1 = d;
-                bestIdx1 = i;
+        }
+
+        if (bestDist1 >= float.MaxValue) return;
+
+        int primaryCount = 0;
+        float bestDist2 = float.MaxValue;
+        for (int i = 0; i < count; i++)
+        {
+            if (!includeEms && topology[i].IsEms) continue;
+            float d = Vector3.Distance(clampedTargetPos, topology[i].PositionTcs);
+            if (MathF.Abs(d - bestDist1) <= tieTolerance)
+            {
+                gains[i] = MathF.Max(gains[i], primaryBoost);
+                primaryCount++;
             }
             else if (d < bestDist2)
             {
                 bestDist2 = d;
-                bestIdx2 = i;
             }
         }
 
-        if (bestIdx1 >= 0)
-            gains[bestIdx1] = MathF.Max(gains[bestIdx1], primaryBoost);
-        if (bestIdx2 >= 0)
-            gains[bestIdx2] = MathF.Max(gains[bestIdx2], secondaryBoost);
+        if (primaryCount == 1 && bestDist2 < float.MaxValue)
+        {
+            for (int i = 0; i < count; i++)
+            {
+                if (!includeEms && topology[i].IsEms) continue;
+                float d = Vector3.Distance(clampedTargetPos, topology[i].PositionTcs);
+                if (MathF.Abs(d - bestDist2) <= tieTolerance)
+                {
+                    gains[i] = MathF.Max(gains[i], secondaryBoost);
+                }
+            }
+        }
     }
 
     private EmsFrameParameters DeriveEmsFromPacket(in LH_EventPacket pkt, float effectiveEnergy)
@@ -1500,6 +1794,21 @@ public sealed class LoomLiteEngine : IDisposable
         float freq = Math.Clamp(safeFreq, 5f, 150f);
         float currentMa = Math.Clamp(safeEnergy * Safety.UserMaxCurrentMa, 0f, SafetyGuard.MaxSafeCurrentMa);
         return new EmsFrameParameters(currentMa, freq, pulseWidth, safeEnergy > 0.01f);
+    }
+
+    /// <summary>
+    /// Maps parametric <c>attack_sharpness</c> [0..1] nonlinearly to attack time in ms
+    /// (0.5 ms crisp transient at 1.0 up to 70.0 ms soft swell at 0.0), capped at 35% of decay time
+    /// so short impulses never lose their peak.
+    /// </summary>
+    public static float ComputeParametricAttackMs(float attackSharpness, float decayMs)
+    {
+        float safeSharpness = float.IsFinite(attackSharpness) ? Math.Clamp(attackSharpness, 0f, 1f) : 0.5f;
+        float safeDecay = float.IsFinite(decayMs) && decayMs > 1f ? Math.Clamp(decayMs, 1f, 10_000f) : 60f;
+        float inv = 1.0f - safeSharpness;
+        float rawAttackMs = 0.5f + 69.5f * inv * inv;
+        float clamped = MathF.Min(rawAttackMs, safeDecay * 0.35f);
+        return safeDecay >= 2.0f ? MathF.Max(0.5f, clamped) : MathF.Max(0.0f, clamped);
     }
 
     private void AddVoiceWithPolyphonyCap(
@@ -1569,7 +1878,7 @@ public sealed class LoomLiteEngine : IDisposable
                 ? Math.Clamp(packet.attack_sharpness, 0f, 1f)
                 : 0.5f;
             decay = safeDecay;
-            attack = Math.Clamp((1.0f - safeSharpness) * 6.0f, 0.5f, 8.0f);
+            attack = ComputeParametricAttackMs(safeSharpness, safeDecay);
             sustainLevel = 0f;
             release = 0f;
             curveType = EnvelopeCurveType.ExponentialDecay;
@@ -1577,6 +1886,8 @@ public sealed class LoomLiteEngine : IDisposable
 
         bool isSustained = packet.payload_type == LH_PayloadType.PcmStream ||
                            (packet.flags & LH_Flags.Sustained) != 0;
+        uint nextSeq = unchecked(++_voiceSeedCounter);
+        uint voiceSeed = unchecked(packet.sequence_id ^ packet.effect_hash ^ (nextSeq * 0x9E3779B9u));
 
         _voices.Add(new ActiveVoice
         {
@@ -1591,6 +1902,7 @@ public sealed class LoomLiteEngine : IDisposable
             CurveType = curveType,
             TotalDurationMs = Math.Max(5.0, attack + decay + release),
             IsSustained = isSustained,
+            VoiceSeed = voiceSeed,
             EmsOverride = ems
         });
     }

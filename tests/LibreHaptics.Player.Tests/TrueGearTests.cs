@@ -271,13 +271,13 @@ public sealed class TrueGearTests
         Assert.Equal(0x00, emsLeftOnly[18]);
         Assert.Equal(0x16, emsLeftOnly[19]);
 
-        // Test pojedynczej ramki wibracji 40 silników (pełna dynamika 0..235 z dokumentacja TrueGear.md §3.1)
+        // Test single 40-motor vibration frame (0..248 hardware scaling with ERM deadzone & gamma 0.82)
         float[] gains40 = new float[40];
         gains40[0] = 1.0f;  // G1 0x8000
-        gains40[39] = 0.5f; // G3 0x0040
+        gains40[39] = 0.5f; // G3 0x0040 (>= 0.40 * 1.0 activation floor)
         byte[] singleVibro = TrueGearBlePacketEncoder.EncodeSingleVibroFrame(gains40, vestIntensityPct: 50);
         Assert.Equal(20, singleVibro.Length);
-        Assert.Equal(117, singleVibro[9]); // (100 * 50 * 235) / 10000 = 117
+        Assert.Equal(124, singleVibro[9]); // 248 * 0.50 = 124
         Assert.Equal(0x80, singleVibro[11]); // G1 high
         Assert.Equal(0x40, singleVibro[16]); // G3 low (0x0040)
 
@@ -497,18 +497,18 @@ public sealed class TrueGearTests
     [Fact]
     public void TrueGearEncoder_VibroGammaCurve_BoostsMidRangeSignalsWhilePreservingPeakAndMaskThreshold()
     {
-        // Przy maxGain = 0.50 i vestIntensityPct = 80:
-        // Liniowo byłoby (50 * 80 * 235) / 10000 = 94.
-        // Z VibroGamma = 0.60: 0.5^0.60 ≈ 0.6598 -> intensityPct = 66 -> (66 * 80 * 235) / 10000 = 124.
+        // At maxGain = 0.50 and vestIntensityPct = 80 with VibroGamma = 0.82, MinKick = 48, MaxScale = 248:
+        // effectiveMinStart = 43.33, effectiveMax = 198.4, norm = (0.50 - 0.05) / 0.95 = 0.4737,
+        // shaped = 0.4737^0.82 = 0.5419 -> intensity ~ 127.
         float[] midGains = new float[40];
         midGains[0] = 0.50f; // row 0, col 0 -> G1 0x8000 (frame[11] = 0x80)
-        midGains[1] = 0.10f; // row 0, col 1 -> 0.10 < 0.50 * 0.35 (0.175) -> nie zapala bitu w masce G1 (0x0400)
-        midGains[2] = 0.25f; // row 0, col 2 -> 0.25 >= 0.175 -> zapala bit w masce G4 (0x8000 -> frame[17] = 0x80)
-        midGains[4] = 0.30f; // row 1, col 0 -> 0.30 >= 0.175 -> zapala bit w masce G1 (0x4000 -> frame[11] |= 0x40)
+        midGains[1] = 0.10f; // row 0, col 1 -> 0.10 < 0.50 * 0.40 (0.20) -> excluded from G1 mask (0x0400)
+        midGains[2] = 0.25f; // row 0, col 2 -> 0.25 >= 0.20 -> sets bit in G4 mask (0x8000 -> frame[17] = 0x80)
+        midGains[4] = 0.30f; // row 1, col 0 -> 0.30 >= 0.20 -> sets bit in G1 mask (0x4000 -> frame[11] |= 0x40)
 
         byte[] frame = TrueGearBlePacketEncoder.EncodeSingleVibroFrame(midGains, vestIntensityPct: 80);
         Assert.Equal(20, frame.Length);
-        Assert.True(frame[9] >= 120 && frame[9] <= 128, $"Expected gamma-boosted intensity ~124, got {frame[9]}");
+        Assert.True(frame[9] >= 123 && frame[9] <= 131, $"Expected deadzone+gamma intensity ~127, got {frame[9]}");
 
         // Sprawdzenie maski G1 (idx 0 = 0x8000, idx 1 wyłączony, idx 4 = 0x4000 -> 0xC0) oraz G4 (idx 2 = 0x8000 -> 0x80)
         Assert.Equal(0xC0, frame[11]); // 0x80 | 0x40 (bez 0x04 z idx 1!)

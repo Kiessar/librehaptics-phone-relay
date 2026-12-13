@@ -84,11 +84,10 @@ public sealed class LoomWave5OptimizationAndSemanticV2Tests
             energy: 0.90f,
             sharpness: 0.70f,
             baseFreqHz: 80f,
-            decayMs: 3000f,
+            decayMs: 6000f,
             spreadRadius: 0.80f,
             bus: LH_BusID.CriticalImpact,
-            flags: LH_Flags.PreferEms);
-        sustained.payload_type = LH_PayloadType.PcmStream;
+            flags: LH_Flags.PreferEms | LH_Flags.Sustained);
         engine.EnqueuePacket(in sustained, new EmsFrameParameters(35f, 80f, 200f, true));
 
         engine.ProcessTick(30.0);
@@ -282,10 +281,10 @@ public sealed class LoomWave5OptimizationAndSemanticV2Tests
         engine.Assets.RegisterGameAsset(asset);
         engine.TriggerNamedEffect("adsr_test");
 
-        // Koniec Decay (t = 30 ms): musi utrzymywać poziom Sustain (~0.65), a nie spaść do 0
+        // End of Decay (t = 30 ms): continuous cell-center H-VBAP scaling (0.55) * sustain (0.65) = ~0.3575
         engine.ProcessTick(30.0);
         float peakAtSustain = mock.LastFrame!.Gains.Max();
-        Assert.True(peakAtSustain > 0.40f, $"Expected sustain level > 0.40, got {peakAtSustain}");
+        Assert.True(peakAtSustain > 0.32f, $"Expected sustain level > 0.32 at 4-motor cell center, got {peakAtSustain}");
 
         // Połowa Release (t = 60 ms): nadal aktywne, ale wyraźnie mniejsze niż Sustain
         engine.ProcessTick(30.0);

@@ -72,15 +72,17 @@ public sealed class LoomMixerTests
     }
 
     [Fact]
-    public void SoftClip_TanhLimitsSaturationSmoothlyBelowOne()
+    public void SoftClip_KneeLimiterIsLinearBelowKneeAndSaturatesSmoothlyBelowOne()
     {
-        Span<float> values = stackalloc float[] { 0.0f, 0.5f, 2.0f, 10.0f };
+        Span<float> values = stackalloc float[] { 0.0f, 0.5f, 0.8f, 1.0f, 2.0f, 10.0f };
         LoomMixer.ApplySoftClip(values);
 
         Assert.Equal(0.0f, values[0], 4);
-        Assert.InRange(values[1], 0.45f, 0.47f);
-        Assert.InRange(values[2], 0.96f, 0.97f);
-        Assert.True(values[3] <= 1.0f && values[3] > 0.99f);
+        Assert.Equal(0.5f, values[1], 4);
+        Assert.Equal(0.8f, values[2], 4);
+        Assert.InRange(values[3], 0.94f, 0.96f);
+        Assert.True(values[4] <= 1.0f && values[4] > 0.99f);
+        Assert.True(values[5] <= 1.0f && values[5] > 0.99f);
     }
 
     [Fact]

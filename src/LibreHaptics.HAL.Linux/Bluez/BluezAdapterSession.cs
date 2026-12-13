@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using Tmds.DBus.Protocol;
 
 namespace LibreHaptics.HAL.Linux.Bluez;
@@ -29,6 +30,11 @@ public sealed class BluezAdapterSession : IDisposable
     public const string DeviceInterface = "org.bluez.Device1";
     public const string GattServiceInterface = "org.bluez.GattService1";
     public const string GattCharacteristicInterface = "org.bluez.GattCharacteristic1";
+
+    private static readonly Dictionary<string, VariantValue> WriteCommandOptions = new()
+    {
+        ["type"] = VariantValue.String("command")
+    };
 
     private readonly SemaphoreSlim _connectGate = new(1, 1);
     private readonly SemaphoreSlim _discoveryGate = new(1, 1);
@@ -226,7 +232,7 @@ public sealed class BluezAdapterSession : IDisposable
         }
     }
 
-    public async Task<bool> WriteCharacteristicCommandAsync(string charPath, byte[] payload, CancellationToken ct = default)
+    public async Task<bool> WriteCharacteristicCommandAsync(string charPath, ReadOnlyMemory<byte> payload, CancellationToken ct = default)
     {
         Connection? conn = _connection;
         if (conn == null || string.IsNullOrEmpty(charPath))
@@ -567,7 +573,7 @@ public sealed class BluezAdapterSession : IDisposable
         return writer.CreateMessage();
     }
 
-    private static MessageBuffer BuildCharWriteMessage(Connection conn, string charPath, byte[] payload)
+    private static MessageBuffer BuildCharWriteMessage(Connection conn, string charPath, ReadOnlyMemory<byte> payload)
     {
         using var writer = conn.GetMessageWriter();
         writer.WriteMethodCallHeader(
@@ -577,11 +583,24 @@ public sealed class BluezAdapterSession : IDisposable
             member: "WriteValue",
             signature: "aya{sv}",
             flags: MessageFlags.None);
-        writer.WriteArray(payload);
-        writer.WriteDictionary(new Dictionary<string, VariantValue>
+        if (MemoryMarshal.TryGetArray(payload, out ArraySegment<byte> segment) &&
+            segment.Array != null &&
+            segment.Offset == 0 &&
+            segment.Count == segment.Array.Length)
         {
-            ["type"] = VariantValue.String("command")
-        });
+            writer.WriteArray(segment.Array);
+        }
+        else
+        {
+            ReadOnlySpan<byte> span = payload.Span;
+            ArrayStart arrayStart = writer.WriteArrayStart(DBusType.Byte);
+            for (int i = 0; i < span.Length; i++)
+            {
+                writer.WriteByte(span[i]);
+            }
+            writer.WriteArrayEnd(arrayStart);
+        }
+        writer.WriteDictionary(WriteCommandOptions);
         return writer.CreateMessage();
     }
 

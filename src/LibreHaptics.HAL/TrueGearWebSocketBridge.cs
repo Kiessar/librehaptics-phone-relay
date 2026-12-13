@@ -12,7 +12,8 @@ namespace LibreHaptics.HAL;
 /// </summary>
 public sealed class TrueGearWebSocketBridge : IHardwareBridge
 {
-    public const double DefaultMinFrameIntervalMs = 10.0; // maks. 100 Hz
+    public const double DefaultMinFrameIntervalMs = 10.0; // max 100 Hz
+    public const double DefaultRefreshIntervalMs = 30.0;  // keep sustained vibrations alive within 40 ms WS window
 
     private readonly IReadOnlyList<ActuatorDefinition> _topology = DeviceTopologies.CreateTrueGearVest();
     private readonly PeakHoldFrameLatch _latch = new(42, DefaultMinFrameIntervalMs);
@@ -26,6 +27,8 @@ public sealed class TrueGearWebSocketBridge : IHardwareBridge
     private ClientWebSocket? _webSocket;
     private CancellationTokenSource? _senderCts;
     private Task? _senderTask;
+    private long _lastSendTicks;
+    private bool _hasActiveLastSent;
     private bool _disposed;
 
     public Uri TargetUri { get; private set; }
@@ -102,6 +105,8 @@ public sealed class TrueGearWebSocketBridge : IHardwareBridge
                 _webSocket = ws;
                 Array.Fill(_lastSentMotorPwm, -1);
                 Array.Fill(_lastSentEmsPwm, -1);
+                _lastSendTicks = 0;
+                _hasActiveLastSent = false;
                 _latch.Reset();
                 StartSenderLoopLocked();
                 return true;
@@ -184,16 +189,20 @@ public sealed class TrueGearWebSocketBridge : IHardwareBridge
             });
         }
 
-        // 2. Opaski EMS na ramionach (action_type = "Electrical"): indeks 0 = Opaska Lewa, indeks 100 = Opaska Prawa
-        // Wysyłane WYŁĄCZNIE gdy SafetyGuard dopuścił EMS (ems.Enabled == true)
+        // 2. Arm EMS channels (action_type = "Electrical"): index 0 = Left Arm, index 100 = Right Arm.
+        // Sent ONLY when SafetyGuard allows EMS (ems.Enabled == true); normalize L/R arm gain by peak arm
+        // so EMS scales linearly with MaxCurrentMa without quadratic E^2 attenuation.
         if (ems is { Enabled: true } validEms)
         {
             float emsScale = Math.Clamp(validEms.MaxCurrentMa / 80.0f, 0f, 1f);
             float leftArmGain = actuatorGains.Length > 40 ? actuatorGains[40] : MaxLeftSide(actuatorGains);
             float rightArmGain = actuatorGains.Length > 41 ? actuatorGains[41] : MaxRightSide(actuatorGains);
+            float maxArmGain = MathF.Max(leftArmGain, rightArmGain);
+            float leftNorm = maxArmGain > 0.01f ? leftArmGain / maxArmGain : 0f;
+            float rightNorm = maxArmGain > 0.01f ? rightArmGain / maxArmGain : 0f;
 
-            int leftEms = Math.Clamp((int)MathF.Round(leftArmGain * emsScale * 100f), 0, 100);
-            int rightEms = Math.Clamp((int)MathF.Round(rightArmGain * emsScale * 100f), 0, 100);
+            int leftEms = Math.Clamp((int)MathF.Round(leftNorm * emsScale * 100f), 0, 100);
+            int rightEms = Math.Clamp((int)MathF.Round(rightNorm * emsScale * 100f), 0, 100);
 
             if (leftEms > 0 && rightEms > 0 && Math.Abs(leftEms - rightEms) <= 10)
             {
@@ -320,22 +329,37 @@ public sealed class TrueGearWebSocketBridge : IHardwareBridge
             if (_latch.TryConsumeReadyFrame(now, _senderGainsScratch, out var ems, out _))
             {
                 bool changed = false;
+                bool anyActive = false;
                 for (int i = 0; i < 40; i++)
                 {
                     int pwm = Math.Clamp((int)MathF.Round(_senderGainsScratch[i] * 100f), 0, 100);
                     currentMotors[i] = pwm;
+                    if (pwm > 0) anyActive = true;
                     if (pwm != _lastSentMotorPwm[i]) changed = true;
                 }
 
                 float emsScale = ems is { Enabled: true } e ? Math.Clamp(e.MaxCurrentMa / 80.0f, 0f, 1f) : 0f;
-                int curEmsF = Math.Clamp((int)MathF.Round(_senderGainsScratch[40] * emsScale * 100f), 0, 100);
-                int curEmsB = Math.Clamp((int)MathF.Round(_senderGainsScratch[41] * emsScale * 100f), 0, 100);
+                float leftGain = _senderGainsScratch[40];
+                float rightGain = _senderGainsScratch[41];
+                float maxArmGain = MathF.Max(leftGain, rightGain);
+                float leftNorm = maxArmGain > 0.01f ? leftGain / maxArmGain : 0f;
+                float rightNorm = maxArmGain > 0.01f ? rightGain / maxArmGain : 0f;
+                int curEmsF = Math.Clamp((int)MathF.Round(leftNorm * emsScale * 100f), 0, 100);
+                int curEmsB = Math.Clamp((int)MathF.Round(rightNorm * emsScale * 100f), 0, 100);
+                if (curEmsF > 0 || curEmsB > 0) anyActive = true;
                 if (curEmsF != _lastSentEmsPwm[0] || curEmsB != _lastSentEmsPwm[1]) changed = true;
 
-                if (!changed) continue;
+                double sinceSendMs = _lastSendTicks == 0
+                    ? DefaultRefreshIntervalMs
+                    : (now - _lastSendTicks) * 1000.0 / Stopwatch.Frequency;
+                bool needsRefresh = anyActive && _hasActiveLastSent && sinceSendMs >= DefaultRefreshIntervalMs;
+
+                if (!changed && !needsRefresh) continue;
 
                 string json = BuildFrameJson(_senderGainsScratch, ems) ?? TrueGearProtocol.EncodeZeroFrame();
                 await SendTextAsync(json, ct).ConfigureAwait(false);
+                _lastSendTicks = Stopwatch.GetTimestamp();
+                _hasActiveLastSent = anyActive;
 
                 for (int i = 0; i < 40; i++) _lastSentMotorPwm[i] = currentMotors[i];
                 _lastSentEmsPwm[0] = curEmsF;
@@ -368,6 +392,8 @@ public sealed class TrueGearWebSocketBridge : IHardwareBridge
         {
             Array.Clear(_lastSentMotorPwm);
             Array.Clear(_lastSentEmsPwm);
+            _lastSendTicks = 0;
+            _hasActiveLastSent = false;
             LastEncodedFrameJson = zeroJson;
             ws = _webSocket;
         }

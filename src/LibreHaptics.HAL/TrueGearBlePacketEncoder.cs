@@ -35,11 +35,14 @@ public sealed class TrueGearBlePacketEncoder
     public const int PacketLength = 20;
     public const int MinFlowControlIntervalMs = 35;
     public const int VibroRefreshIntervalMs = 80;
-    public const int MinErmHoldMs = 95;
+    public const int MinErmHoldMs = 55;
+    public const int ActiveBrakingMinErmHoldMs = 35;
     public const ushort DefaultVibroDurationMs = 120;
-    public const int MaxVibroHardwareScale = 235;
-    public const int MinKickHardwareScale = 20;
-    public const float VibroGamma = 0.60f;
+    public const int MaxVibroHardwareScale = 248;
+    public const int MinKickHardwareScale = 48;
+    public const float VibroGamma = 0.82f;
+    public const float DefaultActivationFloorRatio = 0.40f;
+    public const float MinActiveGainThreshold = 0.05f;
 
     public const byte HeaderByte = 0x68;
     public const byte TailByte = 0x16;
@@ -135,47 +138,141 @@ public sealed class TrueGearBlePacketEncoder
     }
 
     /// <summary>
-    /// Encodes all 40 torso motor gains [0..1] into a single 20-byte BLE frame using a 35% relative
-    /// threshold so weak H-VBAP tails do not light up the whole 1-bit motor bitmask.
+    /// Maps a normalized motor gain [0..1] and user vest slider (0-100%) to raw TrueGear PWM [0..255],
+    /// compensating for ERM static friction deadzone while preserving linear-perceptual separation.
+    /// </summary>
+    public static byte MapGainToHardwareIntensity(float gain, byte vestIntensityPct)
+    {
+        if (vestIntensityPct == 0 || !float.IsFinite(gain) || gain <= MinActiveGainThreshold)
+            return 0;
+
+        float clampedGain = Math.Clamp(gain, 0f, 1f);
+        float slider = Math.Clamp((int)vestIntensityPct, 0, 100) / 100.0f;
+        float effectiveMax = MaxVibroHardwareScale * slider;
+        float effectiveMinStart = slider >= 0.40f
+            ? 34.0f + ((slider - 0.40f) / 0.60f) * (MinKickHardwareScale - 34.0f)
+            : MathF.Max(1.0f, 34.0f * (slider / 0.40f));
+        effectiveMinStart = MathF.Min(effectiveMinStart, effectiveMax);
+
+        float norm = Math.Clamp((clampedGain - MinActiveGainThreshold) / (1.0f - MinActiveGainThreshold), 0f, 1f);
+        float shaped = MathF.Pow(norm, VibroGamma);
+        int intensity = (int)MathF.Round(effectiveMinStart + shaped * (effectiveMax - effectiveMinStart));
+        return (byte)Math.Clamp(intensity, 1, 255);
+    }
+
+    /// <summary>
+    /// Encodes all 40 torso motor gains [0..1] into a single 20-byte BLE frame using
+    /// <see cref="DefaultActivationFloorRatio"/> so weak H-VBAP tails do not flood the 1-bit motor mask.
     /// </summary>
     public static byte[] EncodeSingleVibroFrame(
         ReadOnlySpan<float> actuatorGains,
         byte vestIntensityPct = 80,
         ushort durationMs = DefaultVibroDurationMs)
+        => EncodeSingleVibroFrame(
+            peakGains: actuatorGains,
+            latestGains: actuatorGains,
+            vestIntensityPct: vestIntensityPct,
+            durationMsOverride: durationMs);
+
+    /// <summary>
+    /// Encodes a dual-buffered TrueGear BLE vibration frame (0x01) with hardware <c>startIntensity -&gt; endIntensity</c>
+    /// ramping from window <paramref name="peakGains"/> to end-of-window <paramref name="latestGains"/>.
+    /// Decaying transients emit a downward ramp and shortened packet duration (75-100 ms) for crisp ERM stop.
+    /// </summary>
+    public static byte[] EncodeSingleVibroFrame(
+        ReadOnlySpan<float> peakGains,
+        ReadOnlySpan<float> latestGains,
+        byte vestIntensityPct = 80,
+        ushort? durationMsOverride = null,
+        float activationFloorRatio = DefaultActivationFloorRatio,
+        bool activeBraking = false,
+        float startGainOverride = -1f,
+        float endGainOverride = -1f)
     {
-        int motorCount = Math.Min(40, actuatorGains.Length);
+        int motorCount = Math.Min(40, peakGains.Length);
         ushort g1 = 0, g2 = 0, g3 = 0, g4 = 0;
-        float maxGain = 0f;
+        float peakMax = 0f;
 
         for (int i = 0; i < motorCount; i++)
         {
-            float g = float.IsFinite(actuatorGains[i]) ? Math.Clamp(actuatorGains[i], 0f, 1f) : 0f;
-            if (g > maxGain) maxGain = g;
+            float g = float.IsFinite(peakGains[i]) ? Math.Clamp(peakGains[i], 0f, 1f) : 0f;
+            if (g > peakMax) peakMax = g;
         }
 
-        float activationFloor = MathF.Max(0.05f, maxGain * 0.35f);
+        if (peakMax <= MinActiveGainThreshold || vestIntensityPct == 0)
+        {
+            return BuildShakePacket(0, 0, 0, 0, 0, 0, 0, durationMsOverride ?? DefaultVibroDurationMs, keep: false);
+        }
+
+        float clampedFloorRatio = float.IsFinite(activationFloorRatio) ? Math.Clamp(activationFloorRatio, 0.10f, 0.85f) : DefaultActivationFloorRatio;
+        float activationFloor = MathF.Max(MinActiveGainThreshold, peakMax * clampedFloorRatio);
+        float latestActiveMax = 0f;
+        bool hasLatest = !latestGains.IsEmpty;
 
         for (int i = 0; i < motorCount; i++)
         {
-            float g = float.IsFinite(actuatorGains[i]) ? Math.Clamp(actuatorGains[i], 0f, 1f) : 0f;
-            if (g < activationFloor) continue;
+            float gPeak = float.IsFinite(peakGains[i]) ? Math.Clamp(peakGains[i], 0f, 1f) : 0f;
+            if (gPeak < activationFloor) continue;
 
             int canonical = TrueGearProtocol.TopologyIndexToCanonicalMotorIndex(i);
             ApplyMotorBitToGroups(canonical, ref g1, ref g2, ref g3, ref g4);
+
+            if (hasLatest)
+            {
+                float gLatest = i < latestGains.Length && float.IsFinite(latestGains[i])
+                    ? Math.Clamp(latestGains[i], 0f, 1f)
+                    : 0f;
+                if (gLatest > latestActiveMax)
+                    latestActiveMax = gLatest;
+            }
         }
 
+        if (!hasLatest)
+            latestActiveMax = peakMax;
+
         bool anyMotorActive = (g1 | g2 | g3 | g4) != 0;
+        if (!anyMotorActive)
+        {
+            return BuildShakePacket(0, 0, 0, 0, 0, 0, 0, durationMsOverride ?? DefaultVibroDurationMs, keep: false);
+        }
 
-        float shapedGain = maxGain > 0f ? MathF.Pow(maxGain, VibroGamma) : 0f;
-        int shaped100 = (int)MathF.Round(shapedGain * 100f);
-        int clampedVest = Math.Clamp((int)vestIntensityPct, 0, 100);
-        int rawLinear = (shaped100 * clampedVest * MaxVibroHardwareScale) / 10000;
-        int minKick = (MinKickHardwareScale * clampedVest) / 100;
-        int intensity = (anyMotorActive && maxGain > 0.01f && clampedVest > 0)
-            ? Math.Clamp(Math.Max(Math.Max(1, minKick), rawLinear), 1, 255)
-            : 0;
+        float effectiveStartGain = startGainOverride >= 0f ? Math.Clamp(startGainOverride, 0f, 1f) : peakMax;
+        bool isDecaying = hasLatest && latestActiveMax < peakMax - 0.02f;
+        bool isKickstartRamp = startGainOverride > peakMax + 0.01f;
+        float effectiveEndGain = endGainOverride >= 0f
+            ? Math.Clamp(endGainOverride, 0f, 1f)
+            : (isDecaying ? latestActiveMax : peakMax);
 
-        return BuildShakePacket(g1, g2, g3, g4, (byte)intensity, (byte)intensity, 0, durationMs, keep: false);
+        byte startIntensity = MapGainToHardwareIntensity(effectiveStartGain, vestIntensityPct);
+        byte endIntensity = effectiveEndGain <= MinActiveGainThreshold
+            ? (byte)0
+            : MapGainToHardwareIntensity(effectiveEndGain, vestIntensityPct);
+
+        if (!isDecaying && !isKickstartRamp && endGainOverride < 0f)
+            endIntensity = startIntensity;
+
+        ushort durationMs;
+        if (durationMsOverride.HasValue)
+        {
+            durationMs = durationMsOverride.Value;
+        }
+        else if (isDecaying)
+        {
+            float dropRatio = Math.Clamp((peakMax - latestActiveMax) / MathF.Max(peakMax, 1e-4f), 0f, 1f);
+            durationMs = activeBraking
+                ? (ushort)Math.Clamp((int)MathF.Round(85f - 10f * dropRatio), 75, 85)
+                : (ushort)Math.Clamp((int)MathF.Round(100f - 20f * dropRatio), 80, 100);
+        }
+        else if (isKickstartRamp)
+        {
+            durationMs = activeBraking ? (ushort)95 : (ushort)110;
+        }
+        else
+        {
+            durationMs = DefaultVibroDurationMs;
+        }
+
+        return BuildShakePacket(g1, g2, g3, g4, startIntensity, endIntensity, 0, durationMs, keep: false);
     }
 
     /// <summary>

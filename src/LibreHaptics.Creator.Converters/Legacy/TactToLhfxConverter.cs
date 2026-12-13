@@ -4,6 +4,7 @@ using System.Text.Json;
 using LibreHaptics.Common.Coordinates;
 using LibreHaptics.Core.LHFX.Models;
 using LibreHaptics.Core.LHFX.Serialization;
+using LibreHaptics.Loom.HVBAP;
 
 namespace LibreHaptics.Creator.Converters.Legacy
 {
@@ -224,8 +225,8 @@ namespace LibreHaptics.Creator.Converters.Legacy
                 {
                     int col = idx % 4;       // 0..3
                     int row = idx / 4;       // 0..4 (0 = góra klatki/pleców, 4 = dół pasa)
-                    float x = (col - 1.5f) * 0.6f;
-                    float y = (2.0f - row) * 0.4f;
+                    float x = HardwareTopologyPresets.Torso4x5ColsX[col];
+                    float y = HardwareTopologyPresets.Torso4x5RowsY[row];
                     float w = inten / 100f;
                     cx += x * w;
                     cy += y * w;

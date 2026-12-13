@@ -17,18 +17,18 @@ public sealed class PlayerConfig
     public bool BhapticsBleEnabled { get; set; } = false;
     public string BhapticsBleAddress { get; set; } = string.Empty;
     public BhapticsDeviceModel BhapticsModel { get; set; } = BhapticsDeviceModel.TactSuitX40;
-    public byte BhapticsVestIntensityPct { get; set; } = 65;
+    public byte BhapticsVestIntensityPct { get; set; } = 80;
 
     public bool BhapticsTactosyEnabled { get; set; } = false;
     public string BhapticsTactosyLeftAddress { get; set; } = string.Empty;
     public string BhapticsTactosyRightAddress { get; set; } = string.Empty;
-    public byte BhapticsTactosyIntensityPct { get; set; } = 65;
+    public byte BhapticsTactosyIntensityPct { get; set; } = 80;
 
     public int DspNormalFrequencyHz { get; set; } = 250;
     public int DspCombatFrequencyHz { get; set; } = 500;
 
     public bool TrueGearBleEnabled { get; set; } = true;
-    public byte TrueGearVestIntensityPct { get; set; } = 70;
+    public byte TrueGearVestIntensityPct { get; set; } = 80;
     public byte TrueGearEmsIntensityPct { get; set; } = 30;
     public int VirtualTrueGearListenPort { get; set; } = VirtualTrueGearServer.DefaultPort;
 
@@ -82,6 +82,8 @@ public sealed class PlayerConfig
     public bool EnableBhapticsEmulator { get; set; } = true;
     public bool EnableTrueGearEmulator { get; set; } = true;
     public bool EnableOwoEmulator { get; set; } = true;
+    public bool EnableCs2GsiBridge { get; set; } = true;
+    public int Cs2GsiListenPort { get; set; } = 3000;
     public int WindowWidth { get; set; } = 1280;
     public int WindowHeight { get; set; } = 760;
 }

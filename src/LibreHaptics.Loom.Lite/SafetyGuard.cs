@@ -225,7 +225,12 @@ public sealed class SafetyGuard
     {
         // 1. 100 ms Timeout Watchdog
         _msSinceLastPacket += elapsedMs;
-        if (hasActiveSustainedEffects && _msSinceLastPacket >= WatchdogTimeoutMs)
+        if (!hasActiveSustainedEffects)
+        {
+            // Clear sticky watchdog state once no sustained effects remain active so new/remaining one-shots are not silenced.
+            _watchdogTriggered = false;
+        }
+        else if (_msSinceLastPacket >= WatchdogTimeoutMs)
         {
             if (!_watchdogTriggered)
             {

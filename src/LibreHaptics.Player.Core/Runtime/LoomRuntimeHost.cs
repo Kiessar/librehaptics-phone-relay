@@ -35,9 +35,11 @@ public sealed record RuntimeHardwareStatusSnapshot
     public bool TactosyLeftConnected { get; init; }
     public byte TactosyLeftBatteryPct { get; init; }
     public bool TactosyLeftHasBattery { get; init; }
+    public BhapticsDeviceModel TactosyLeftModel { get; init; } = BhapticsDeviceModel.TactosyArmLeft;
     public bool TactosyRightConnected { get; init; }
     public byte TactosyRightBatteryPct { get; init; }
     public bool TactosyRightHasBattery { get; init; }
+    public BhapticsDeviceModel TactosyRightModel { get; init; } = BhapticsDeviceModel.TactosyArmRight;
     public bool TrueGearConnected { get; init; }
     public bool TrueGearScanning { get; init; }
     public byte TrueGearBatteryPct { get; init; }
@@ -530,13 +532,7 @@ public sealed class LoomRuntimeHost : IDisposable
             if (hardware.BleConnected)
             {
                 hwMask |= 0x01;
-                activeActuators += hardware.BhapticsModel switch
-                {
-                    BhapticsDeviceModel.TactSuitX16 => 16,
-                    BhapticsDeviceModel.TactalHead => 6,
-                    BhapticsDeviceModel.TactosyArm or BhapticsDeviceModel.TactosyArmLeft or BhapticsDeviceModel.TactosyArmRight => 6,
-                    _ => 40
-                };
+                activeActuators += BhapticsBlePacketEncoder.GetMotorCount(hardware.BhapticsModel);
                 if (hardware.BleHasBattery && hardware.BleBatteryPct > 0)
                     minBattery = Math.Min(minBattery, hardware.BleBatteryPct);
             }
@@ -544,7 +540,7 @@ public sealed class LoomRuntimeHost : IDisposable
             if (hardware.TactosyLeftConnected)
             {
                 hwMask |= 0x01;
-                activeActuators += 6;
+                activeActuators += BhapticsBlePacketEncoder.GetMotorCount(hardware.TactosyLeftModel);
                 if (hardware.TactosyLeftHasBattery && hardware.TactosyLeftBatteryPct > 0)
                     minBattery = Math.Min(minBattery, hardware.TactosyLeftBatteryPct);
             }
@@ -552,7 +548,7 @@ public sealed class LoomRuntimeHost : IDisposable
             if (hardware.TactosyRightConnected)
             {
                 hwMask |= 0x01;
-                activeActuators += 6;
+                activeActuators += BhapticsBlePacketEncoder.GetMotorCount(hardware.TactosyRightModel);
                 if (hardware.TactosyRightHasBattery && hardware.TactosyRightBatteryPct > 0)
                     minBattery = Math.Min(minBattery, hardware.TactosyRightBatteryPct);
             }
@@ -566,7 +562,7 @@ public sealed class LoomRuntimeHost : IDisposable
             if (hardware.TrueGearConnected)
             {
                 hwMask |= 0x04;
-                activeActuators += 20;
+                activeActuators += 40;
                 if (hardware.TrueGearBatteryPct > 0)
                     minBattery = Math.Min(minBattery, hardware.TrueGearBatteryPct);
             }
@@ -574,7 +570,7 @@ public sealed class LoomRuntimeHost : IDisposable
             if (hardware.TrueGearLeftArmEmsConnected)
             {
                 hwMask |= 0x04;
-                activeActuators += 2;
+                activeActuators += 1;
                 if (hardware.TrueGearLeftArmEmsBatteryPct > 0)
                     minBattery = Math.Min(minBattery, hardware.TrueGearLeftArmEmsBatteryPct);
             }
@@ -582,7 +578,7 @@ public sealed class LoomRuntimeHost : IDisposable
             if (hardware.TrueGearRightArmEmsConnected)
             {
                 hwMask |= 0x04;
-                activeActuators += 2;
+                activeActuators += 1;
                 if (hardware.TrueGearRightArmEmsBatteryPct > 0)
                     minBattery = Math.Min(minBattery, hardware.TrueGearRightArmEmsBatteryPct);
             }

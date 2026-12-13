@@ -7,18 +7,22 @@ namespace LibreHaptics.HAL;
 /// </summary>
 public static class BleWriterSchedule
 {
-    /// <summary>Domyślny timeout potwierdzenia zapisu GATT bHaptics (ms).</summary>
+    /// <summary>Default GATT write confirmation timeout for bHaptics (ms).</summary>
     public const double DefaultBhapticsWriteTimeoutMs = 80.0;
-    /// <summary>Minimalny czas podtrzymania rozruchu silników ERM bHaptics przed wysłaniem ramki zerującej (ms).</summary>
-    public const double DefaultBhapticsMinErmHoldMs = 75.0;
-    /// <summary>Interwał odświeżania (keepalive) dla aktywnych silników bHaptics BLE (ms).</summary>
+    /// <summary>Minimum ERM motor spin-up hold duration before sending a zero frame on bHaptics (ms).</summary>
+    public const double DefaultBhapticsMinErmHoldMs = 45.0;
+    /// <summary>Shortened ERM hold duration used when <see cref="VibroFrameHints.ActiveBraking"/> is set on bHaptics (ms).</summary>
+    public const double DefaultBhapticsActiveBrakingMinErmHoldMs = 28.0;
+    /// <summary>Active motor keepalive interval for bHaptics BLE (ms).</summary>
     public const double DefaultBhapticsKeepaliveIntervalMs = 800.0;
-    /// <summary>Domyślny interwał Flow Control dla TrueGear BLE (ms).</summary>
+    /// <summary>Default Flow Control interval for TrueGear BLE (ms).</summary>
     public const double DefaultTrueGearFlowControlMs = 35.0;
-    /// <summary>Domyślny interwał odświeżania / hamowania wibracji dla TrueGear BLE (ms).</summary>
+    /// <summary>Default vibration refresh / zero-braking interval for TrueGear BLE (ms).</summary>
     public const double DefaultTrueGearRefreshIntervalMs = 80.0;
-    /// <summary>Minimalny czas podtrzymania rozruchu silników ERM przed wysłaniem ramki zerującej (ms).</summary>
-    public const double DefaultTrueGearMinErmHoldMs = 95.0;
+    /// <summary>Minimum ERM motor spin-up hold duration before sending a zero frame on TrueGear (ms).</summary>
+    public const double DefaultTrueGearMinErmHoldMs = 55.0;
+    /// <summary>Shortened ERM hold duration used when <see cref="VibroFrameHints.ActiveBraking"/> is set on TrueGear (ms).</summary>
+    public const double DefaultTrueGearActiveBrakingMinErmHoldMs = 35.0;
 
     /// <summary>
     /// Wylicza dokładny czas oczekiwania (w ms lub <see cref="Timeout.Infinite"/>) dla wątku nadawczego bHaptics BLE.

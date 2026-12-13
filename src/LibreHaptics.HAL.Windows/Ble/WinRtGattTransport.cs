@@ -1,8 +1,10 @@
 using System.Collections.Concurrent;
+using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.WindowsRuntime;
 using System.Runtime.Versioning;
 using Windows.Devices.Bluetooth;
 using Windows.Devices.Bluetooth.GenericAttributeProfile;
+using Windows.Storage.Streams;
 
 namespace LibreHaptics.HAL.Windows.Ble;
 
@@ -104,6 +106,9 @@ public sealed class WinRtGattTransport : IBleGattTransport
                 _connected = true;
             }
 
+            // Note: BluetoothLEPreferredConnectionParametersRequest (ThroughputOptimized) requires Windows 11 SDK
+            // (10.0.22000+), whereas this project targets net8.0-windows10.0.19041.0.
+
             ConnectionStateChanged?.Invoke(true);
             return true;
         }
@@ -204,8 +209,10 @@ public sealed class WinRtGattTransport : IBleGattTransport
                 ? GattWriteOption.WriteWithoutResponse
                 : GattWriteOption.WriteWithResponse;
 
-            byte[] bytes = payload.ToArray();
-            GattWriteResult result = await ch.WriteValueWithResultAsync(bytes.AsBuffer(), option)
+            IBuffer buffer = MemoryMarshal.TryGetArray(payload, out ArraySegment<byte> segment) && segment.Array != null
+                ? segment.Array.AsBuffer(segment.Offset, segment.Count)
+                : payload.ToArray().AsBuffer();
+            GattWriteResult result = await ch.WriteValueWithResultAsync(buffer, option)
                 .AsTask(ct)
                 .ConfigureAwait(false);
             return result.Status == GattCommunicationStatus.Success;

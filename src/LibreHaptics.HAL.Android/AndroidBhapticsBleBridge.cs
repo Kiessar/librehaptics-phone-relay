@@ -31,6 +31,8 @@ public sealed class AndroidBhapticsBleBridge : IHardwareBridge
     private readonly IReadOnlyList<ActuatorDefinition> _topology;
     private readonly PeakHoldFrameLatch _latch;
     private readonly float[] _writerGainsScratch;
+    private readonly long[] _motorStoppedSinceTicks;
+    private readonly long[] _motorKickstartUntilTicks;
     private readonly byte[] _pendingPacketBuffer;
     private readonly byte[] _txSendBuffer;
     private readonly byte[] _lastSentPacketBuffer;
@@ -55,7 +57,7 @@ public sealed class AndroidBhapticsBleBridge : IHardwareBridge
     private Task? _writerTask;
     private CancellationTokenSource? _reconnectCts;
 
-    private int _intensityPct = 65;
+    private int _intensityPct = 80;
     private float _vibroGamma = BhapticsBlePacketEncoder.DefaultVibroGamma;
     private int _reconnectAttempt;
     private long _connectStartTicks;
@@ -64,6 +66,7 @@ public sealed class AndroidBhapticsBleBridge : IHardwareBridge
     private bool _pendingPacketIsZero;
     private bool _pendingZeroFrame;
     private bool _hasActiveLastSentMotors;
+    private bool _burstActiveBraking;
     private bool _pendingZeroAfterHold;
     private long _lastSendTicks;
     private long _vibroBurstStartTicks;
@@ -78,10 +81,16 @@ public sealed class AndroidBhapticsBleBridge : IHardwareBridge
     private long _lastBatteryPollTicks;
     private bool _disposed;
 
+    public double MinErmHoldMs { get; set; } = BleWriterSchedule.DefaultBhapticsMinErmHoldMs;
+    public double ActiveBrakingMinErmHoldMs { get; set; } = BleWriterSchedule.DefaultBhapticsActiveBrakingMinErmHoldMs;
+    public double KickstartColdIdleMs { get; set; } = ErmKickstartHelper.DefaultColdIdleMs;
+    public double KickstartDurationMs { get; set; } = 25.0;
+    public float KickstartMaxBoost { get; set; } = ErmKickstartHelper.DefaultMaxBoostFraction;
+
     public string TargetDeviceAddress { get; set; }
     public BhapticsDeviceModel DeviceModel => _encoder.Model;
 
-    /// <summary>Globalne skalowanie mocy wibracji dla tego urządzenia bHaptics (0–100%, domyślnie 65%).</summary>
+    /// <summary>Global vibration intensity scaling for this bHaptics device (0-100%, default 80%).</summary>
     public byte IntensityPct
     {
         get => (byte)Volatile.Read(ref _intensityPct);
@@ -149,10 +158,14 @@ public sealed class AndroidBhapticsBleBridge : IHardwareBridge
             BhapticsDeviceModel.TactalHead => DeviceTopologies.CreateBhapticsTactal(),
             BhapticsDeviceModel.TactosyArmLeft or BhapticsDeviceModel.TactosyArm => DeviceTopologies.CreateBhapticsTactosyArm(isLeft: true),
             BhapticsDeviceModel.TactosyArmRight => DeviceTopologies.CreateBhapticsTactosyArm(isLeft: false),
+            BhapticsDeviceModel.Tactosy2ArmLeft => DeviceTopologies.CreateBhapticsTactosy2Arm(isLeft: true),
+            BhapticsDeviceModel.Tactosy2ArmRight => DeviceTopologies.CreateBhapticsTactosy2Arm(isLeft: false),
             _ => DeviceTopologies.CreateBhapticsX40()
         };
         _latch = new PeakHoldFrameLatch(_topology.Count, MinBleFrameIntervalMs);
         _writerGainsScratch = new float[_topology.Count];
+        _motorStoppedSinceTicks = new long[_topology.Count];
+        _motorKickstartUntilTicks = new long[_topology.Count];
 
         int packetLen = _encoder.PacketByteLength;
         _pendingPacketBuffer = new byte[packetLen];
@@ -162,6 +175,7 @@ public sealed class AndroidBhapticsBleBridge : IHardwareBridge
     }
 
     public ActuatorLatencyProfile GetLatencyProfile() => ActuatorLatencyProfile.Erm;
+    public float MaxTextureModulationHz => 14f;
     public IReadOnlyList<ActuatorDefinition> GetActuatorTopology() => _topology;
 
     /// <summary>
@@ -498,10 +512,13 @@ public sealed class AndroidBhapticsBleBridge : IHardwareBridge
         {
             Array.Clear(_pendingPacketBuffer);
             Array.Clear(_lastSentPacketBuffer);
+            Array.Clear(_motorStoppedSinceTicks);
+            Array.Clear(_motorKickstartUntilTicks);
             _hasPendingPacket = false;
             _pendingPacketIsZero = false;
             _pendingZeroFrame = false;
             _hasActiveLastSentMotors = false;
+            _burstActiveBraking = false;
             _pendingZeroAfterHold = false;
             _lastSendTicks = 0;
             _vibroBurstStartTicks = 0;
@@ -509,11 +526,14 @@ public sealed class AndroidBhapticsBleBridge : IHardwareBridge
     }
 
     public void SubmitFrame(ReadOnlySpan<float> actuatorGains, EmsFrameParameters? ems = null)
+        => SubmitFrame(actuatorGains, ems, VibroFrameHints.Default);
+
+    public void SubmitFrame(ReadOnlySpan<float> actuatorGains, EmsFrameParameters? ems, in VibroFrameHints hints)
     {
         if (!IsConnected || _disposed || _txCharacteristic == null) return;
 
-        // Peak-Hold Latch: kumulujemy szczyty między oknami BLE (~12 ms), opróżniane przez wątek StartWriterLoop
-        _latch.Latch(actuatorGains, ems);
+        // Peak-Hold Latch: accumulate peaks and frame hints between BLE (~12 ms) intervals
+        _latch.Latch(actuatorGains, ems, in hints);
         SignalWriter();
     }
 
@@ -681,9 +701,9 @@ public sealed class AndroidBhapticsBleBridge : IHardwareBridge
                                 continue;
                             }
 
-                            // 2. Pobranie ramki Peak-Hold (~12 ms) i bezalokacyjne kodowanie do slotu latest-frame
+                            // 2. Consume Peak-Hold (~12 ms), apply ERM cold-start kickstart, and encode zero-alloc packet
                             if (readyToTx && !_pendingEmergencyZero &&
-                                _latch.TryConsumeReadyFrame(nowTicks, _writerGainsScratch, out _, out bool latchAllZero))
+                                _latch.TryConsumeReadyFrame(nowTicks, _writerGainsScratch, out _, out VibroFrameHints hints, out bool latchAllZero))
                             {
                                 byte intensityPct = IntensityPct;
                                 float gamma = VibroGamma;
@@ -696,6 +716,7 @@ public sealed class AndroidBhapticsBleBridge : IHardwareBridge
                                     }
                                     else
                                     {
+                                        ApplyColdStartKickstartLocked(nowTicks, hints.PeakSharpness);
                                         int len = _encoder.EncodeFrameTo(_writerGainsScratch, _txSendBuffer, intensityPct, gamma);
                                         if (IsAllZero(_txSendBuffer.AsSpan(0, len)))
                                         {
@@ -703,17 +724,38 @@ public sealed class AndroidBhapticsBleBridge : IHardwareBridge
                                         }
                                         else
                                         {
-                                            Buffer.BlockCopy(_txSendBuffer, 0, _pendingPacketBuffer, 0, len);
-                                            _hasPendingPacket = true;
-                                            _pendingPacketIsZero = false;
-                                            _pendingZeroFrame = false;
-                                            _pendingZeroAfterHold = false;
+                                            double sinceSendMs = _lastSendTicks == 0
+                                                ? BleWriterSchedule.DefaultBhapticsKeepaliveIntervalMs
+                                                : (nowTicks - _lastSendTicks) * 1000.0 / Stopwatch.Frequency;
+                                            bool isDuplicateOfActive = _hasActiveLastSentMotors &&
+                                                !(_hasPendingPacket && !_pendingPacketIsZero) &&
+                                                !_pendingZeroFrame &&
+                                                sinceSendMs < BleWriterSchedule.DefaultBhapticsKeepaliveIntervalMs &&
+                                                _txSendBuffer.AsSpan(0, len).SequenceEqual(_lastSentPacketBuffer.AsSpan(0, len));
+
+                                            if (isDuplicateOfActive)
+                                            {
+                                                _pendingZeroAfterHold = false;
+                                            }
+                                            else
+                                            {
+                                                if (!_hasActiveLastSentMotors && !(_hasPendingPacket && !_pendingPacketIsZero))
+                                                    _burstActiveBraking = hints.ActiveBraking;
+                                                else
+                                                    _burstActiveBraking |= hints.ActiveBraking;
+
+                                                Buffer.BlockCopy(_txSendBuffer, 0, _pendingPacketBuffer, 0, len);
+                                                _hasPendingPacket = true;
+                                                _pendingPacketIsZero = false;
+                                                _pendingZeroFrame = false;
+                                                _pendingZeroAfterHold = false;
+                                            }
                                         }
                                     }
                                 }
                             }
 
-                            // 3. Obsługa ERM hold (75 ms) oraz keepalive (800 ms, wyłącznie przy aktywnych silnikach)
+                            // 3. Handle ERM hold and keepalive (800 ms when motors remain active)
                             double remainingErmHoldMs = 0.0;
                             double nextKeepaliveRemMs = double.PositiveInfinity;
                             bool hasQueuedPacket = false;
@@ -722,13 +764,14 @@ public sealed class AndroidBhapticsBleBridge : IHardwareBridge
                             {
                                 lock (_txLock)
                                 {
+                                    double effectiveMinErmHoldMs = GetEffectiveMinErmHoldMsLocked();
                                     if (_pendingZeroAfterHold && _hasActiveLastSentMotors &&
                                         !(_hasPendingPacket && !_pendingPacketIsZero))
                                     {
                                         double burstElapsedMs = _vibroBurstStartTicks == 0
-                                            ? BhapticsBlePacketEncoder.MinErmHoldMs
+                                            ? effectiveMinErmHoldMs
                                             : (nowTicks - _vibroBurstStartTicks) * 1000.0 / Stopwatch.Frequency;
-                                        if (burstElapsedMs >= BhapticsBlePacketEncoder.MinErmHoldMs)
+                                        if (burstElapsedMs >= effectiveMinErmHoldMs)
                                         {
                                             _encoder.EncodeZeroFrameTo(_pendingPacketBuffer);
                                             _hasPendingPacket = true;
@@ -738,7 +781,7 @@ public sealed class AndroidBhapticsBleBridge : IHardwareBridge
                                         }
                                         else
                                         {
-                                            remainingErmHoldMs = BhapticsBlePacketEncoder.MinErmHoldMs - burstElapsedMs;
+                                            remainingErmHoldMs = effectiveMinErmHoldMs - burstElapsedMs;
                                         }
                                     }
 
@@ -813,6 +856,8 @@ public sealed class AndroidBhapticsBleBridge : IHardwareBridge
                                                         Array.Clear(_lastSentPacketBuffer);
                                                         _hasActiveLastSentMotors = false;
                                                         _vibroBurstStartTicks = 0;
+                                                        _burstActiveBraking = false;
+                                                        MarkAllMotorsStoppedLocked(sentAt);
                                                     }
                                                     else
                                                     {
@@ -927,7 +972,6 @@ public sealed class AndroidBhapticsBleBridge : IHardwareBridge
 
     private void HandleIncomingZeroFrameLocked(long nowTicks)
     {
-        // Jeśli mamy jeszcze niewysłany, niezerowy impuls w slocie, pozwól mu się uruchomić i wyzeruj po ERM hold.
         if (_hasPendingPacket && !_pendingPacketIsZero)
         {
             _pendingZeroAfterHold = true;
@@ -936,10 +980,11 @@ public sealed class AndroidBhapticsBleBridge : IHardwareBridge
 
         if (_hasActiveLastSentMotors)
         {
+            double effectiveMinErmHoldMs = GetEffectiveMinErmHoldMsLocked();
             double burstElapsedMs = _vibroBurstStartTicks == 0
-                ? BhapticsBlePacketEncoder.MinErmHoldMs
+                ? effectiveMinErmHoldMs
                 : (nowTicks - _vibroBurstStartTicks) * 1000.0 / Stopwatch.Frequency;
-            if (burstElapsedMs < BhapticsBlePacketEncoder.MinErmHoldMs)
+            if (burstElapsedMs < effectiveMinErmHoldMs)
             {
                 _pendingZeroAfterHold = true;
                 return;
@@ -950,6 +995,67 @@ public sealed class AndroidBhapticsBleBridge : IHardwareBridge
             _pendingPacketIsZero = true;
             _pendingZeroFrame = true;
             _pendingZeroAfterHold = false;
+        }
+    }
+
+    private double GetEffectiveMinErmHoldMsLocked()
+        => _burstActiveBraking
+            ? Math.Min(MinErmHoldMs, ActiveBrakingMinErmHoldMs)
+            : MinErmHoldMs;
+
+    private bool IsMotorColdLocked(int motorIndex, long nowTicks)
+    {
+        long stoppedTicks = _motorStoppedSinceTicks[motorIndex];
+        if (stoppedTicks == 0)
+            return true;
+        if (stoppedTicks < 0)
+            return false;
+
+        double idleMs = (nowTicks - stoppedTicks) * 1000.0 / Stopwatch.Frequency;
+        return idleMs >= KickstartColdIdleMs;
+    }
+
+    private void ApplyColdStartKickstartLocked(long nowTicks, float peakSharpness)
+    {
+        long kickstartDurationTicks = (long)Math.Round(Math.Max(0.0, KickstartDurationMs) * Stopwatch.Frequency / 1000.0);
+        for (int i = 0; i < _writerGainsScratch.Length; i++)
+        {
+            float g = _writerGainsScratch[i];
+            if (g > 0.02f)
+            {
+                bool isCold = IsMotorColdLocked(i, nowTicks);
+                bool inKickWindow = !isCold && _motorKickstartUntilTicks[i] > nowTicks;
+                if (isCold)
+                {
+                    _motorStoppedSinceTicks[i] = -1;
+                    if (g >= ErmKickstartHelper.DefaultMinGainForKickstart)
+                        _motorKickstartUntilTicks[i] = nowTicks + kickstartDurationTicks;
+                }
+                if ((isCold || inKickWindow) && g >= ErmKickstartHelper.DefaultMinGainForKickstart)
+                {
+                    _writerGainsScratch[i] = ErmKickstartHelper.ApplyColdStartBoost(
+                        g,
+                        isColdStart: true,
+                        peakSharpness,
+                        KickstartMaxBoost);
+                }
+            }
+            else
+            {
+                if (_motorStoppedSinceTicks[i] == -1)
+                    _motorStoppedSinceTicks[i] = nowTicks;
+                _motorKickstartUntilTicks[i] = 0;
+            }
+        }
+    }
+
+    private void MarkAllMotorsStoppedLocked(long nowTicks)
+    {
+        for (int i = 0; i < _motorStoppedSinceTicks.Length; i++)
+        {
+            if (_motorStoppedSinceTicks[i] == -1)
+                _motorStoppedSinceTicks[i] = nowTicks;
+            _motorKickstartUntilTicks[i] = 0;
         }
     }
 
@@ -1135,7 +1241,7 @@ public sealed class AndroidBhapticsBleBridge : IHardwareBridge
                             var cccd = battChar.GetDescriptor(UUID.FromString(BhapticsGattProfile.ClientCharacteristicConfigUuid.ToString()));
                             if (cccd != null && BluetoothGattDescriptor.EnableNotificationValue != null)
                             {
-                                owner._batteryNotifyEnabled = true;
+                                owner._batteryNotifyEnabled = false;
                                 owner._isWriting = true;
                                 owner._lastWriteStartTicks = Stopwatch.GetTimestamp();
                                 if (OperatingSystem.IsAndroidVersionAtLeast(33))
@@ -1182,6 +1288,11 @@ public sealed class AndroidBhapticsBleBridge : IHardwareBridge
 
         public override void OnDescriptorWrite(BluetoothGatt? gatt, BluetoothGattDescriptor? descriptor, GattStatus status)
         {
+            if (descriptor?.Characteristic != null && IsBatteryCharacteristic(descriptor.Characteristic))
+            {
+                owner._batteryNotifyEnabled = status == GattStatus.Success;
+            }
+
             bool readStarted = false;
             if (gatt != null && owner._batteryCharacteristic != null && owner.IsConnected)
             {

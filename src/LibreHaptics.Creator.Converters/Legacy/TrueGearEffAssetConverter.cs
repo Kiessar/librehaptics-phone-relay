@@ -4,6 +4,7 @@ using System.Linq;
 using System.Numerics;
 using System.Text.Json;
 using LibreHaptics.Core.LHFX.Models;
+using LibreHaptics.Loom.HVBAP;
 
 namespace LibreHaptics.Creator.Converters.Legacy
 {
@@ -182,8 +183,8 @@ namespace LibreHaptics.Creator.Converters.Legacy
                         {
                             int row = idx / 4;
                             int col = idx % 4;
-                            float x = (col - 1.5f) * 0.6f;
-                            float y = (2.0f - row) * 0.4f;
+                            float x = HardwareTopologyPresets.Torso4x5ColsX[col];
+                            float y = HardwareTopologyPresets.Torso4x5RowsY[row];
                             validPositions.Add(new Vector3(x, y, 1.0f));
                             normalizedIndices.Add(idx);
                         }
@@ -192,8 +193,8 @@ namespace LibreHaptics.Creator.Converters.Legacy
                             int local = idx - 100;
                             int row = local / 4;
                             int col = local % 4;
-                            float x = (col - 1.5f) * 0.6f;
-                            float y = (2.0f - row) * 0.4f;
+                            float x = HardwareTopologyPresets.Torso4x5ColsX[col];
+                            float y = HardwareTopologyPresets.Torso4x5RowsY[row];
                             validPositions.Add(new Vector3(x, y, -1.0f));
                             normalizedIndices.Add(20 + local);
                         }

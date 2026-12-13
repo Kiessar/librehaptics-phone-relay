@@ -7,7 +7,12 @@ public sealed record TrueGearBridgeOptions
 {
     public double FlowControlMs { get; init; } = TrueGearBlePacketEncoder.MinFlowControlIntervalMs;
     public double RefreshIntervalMs { get; init; } = TrueGearBlePacketEncoder.VibroRefreshIntervalMs;
-    public double MinErmHoldMs { get; init; } = TrueGearBlePacketEncoder.MinErmHoldMs;
+    public double MinErmHoldMs { get; init; } = BleWriterSchedule.DefaultTrueGearMinErmHoldMs;
+    public double ActiveBrakingMinErmHoldMs { get; init; } = BleWriterSchedule.DefaultTrueGearActiveBrakingMinErmHoldMs;
+    public double KickstartColdIdleMs { get; init; } = ErmKickstartHelper.DefaultColdIdleMs;
+    public float KickstartMaxBoost { get; init; } = ErmKickstartHelper.DefaultMaxBoostFraction;
+    public float ActivationFloorRatio { get; init; } = TrueGearBlePacketEncoder.DefaultActivationFloorRatio;
+    public double EmsColdWakeThresholdMs { get; init; } = 1500.0;
     public double MinEmsRetriggerMs { get; init; } = 95.0;
     public int EmergencyGapMs { get; init; } = 20;
     public int DisposeEmergencyWaitMs { get; init; } = 85;
@@ -18,9 +23,9 @@ public sealed record TrueGearBridgeOptions
 /// <summary>
 /// Cross-platform BLE GATT bridge for TrueGear (ME02 + Arm EMS L/R) over
 /// <see cref="IBleGattTransport"/> and <see cref="IBleScanner"/>.
-/// Preserves v0.5.1 tuning (35 ms flow control, 80 ms refresh, 95 ms ERM hold,
-/// hysteresis/cooldown/full-auto EMS gate, fair ERM/EMS alternation, 0x81 telemetry,
-/// and EMS-first EmergencyStop serialization).
+/// Implements dual-buffered peak/latest 0x01 hardware ramps, ERM static-friction deadzone
+/// and cold-start kickstart, ActiveBraking hold shortening, linear EMS scaling with attack
+/// peak updates, fair ERM/EMS alternation, 0x81 telemetry, and EMS-first EmergencyStop serialization.
 /// </summary>
 public sealed class TrueGearBleBridge : IHardwareBridge
 {
@@ -31,6 +36,15 @@ public sealed class TrueGearBleBridge : IHardwareBridge
         Idle = 0,
         Wake = 1,
         Ems = 2
+    }
+
+    private enum PreparedFrameKind
+    {
+        None = 0,
+        Wake = 1,
+        Ems = 2,
+        ZeroShake = 3,
+        Vibro = 4
     }
 
     private readonly IBleGattTransport _transport;
@@ -45,8 +59,12 @@ public sealed class TrueGearBleBridge : IHardwareBridge
     private readonly SemaphoreSlim _wakeSignal = new(0, 1);
     private readonly ManualResetEventSlim _emergencyCompletedEvent = new(true);
 
-    private readonly float[] _currentMotorGains = new float[40];
+    private readonly float[] _peakMotorGains = new float[40];
+    private readonly float[] _latestMotorGains = new float[40];
+    private readonly float[] _inflightPeakGains = new float[40];
+    private readonly float[] _inflightLatestGains = new float[40];
     private readonly float[] _lastSentMotorGains = new float[40];
+    private readonly long[] _motorStoppedSinceTicks = new long[40];
     private readonly Queue<byte[]> _pendingTestFrames = new();
 
     private CancellationTokenSource? _writerCts;
@@ -60,9 +78,22 @@ public sealed class TrueGearBleBridge : IHardwareBridge
     private bool _pendingForceZeroShake;
     private long _vibroBurstStartTicks;
     private long _lastSendTicks;
+    private long _lastVibroSendTicks;
+
+    private bool _windowHasHints;
+    private bool _windowActiveBraking;
+    private float _windowPeakSharpness = 0.5f;
+    private float _windowDominantFreqHz;
+    private float _windowDominantPeakGain;
+    private bool _burstActiveBraking;
 
     private TxStage _txStage = TxStage.Idle;
     private byte[]? _pendingEmsFrame;
+    private ushort _pendingEmsCurrent;
+    private float _pendingEmsPeakArm;
+    private bool _pendingEmsLeftArm;
+    private bool _pendingEmsRightArm;
+    private double _pendingEmsDtMs;
     private bool _lastTxWasVibro;
     private float _prevLeftArmGain;
     private float _prevRightArmGain;
@@ -75,7 +106,7 @@ public sealed class TrueGearBleBridge : IHardwareBridge
     private volatile bool _isConnecting;
     private volatile bool _pendingEmergencyStop;
     private volatile bool _manualShutdown;
-    private int _vestIntensityPct = 70;
+    private int _vestIntensityPct = 80;
     private int _emsIntensityPct = 30;
     private int _reconnectAttempts;
     private long _lastScanRequestTicks;
@@ -112,7 +143,9 @@ public sealed class TrueGearBleBridge : IHardwareBridge
                 {
                     if (_hasActiveLastSentMotors)
                     {
-                        Array.Clear(_currentMotorGains);
+                        Array.Clear(_peakMotorGains);
+                        Array.Clear(_latestMotorGains);
+                        ResetWindowHintsLocked();
                         _hasNewMotorData = true;
                         _pendingForceZeroShake = true;
                         _pendingZeroAfterHold = false;
@@ -159,6 +192,7 @@ public sealed class TrueGearBleBridge : IHardwareBridge
     }
 
     public ActuatorLatencyProfile GetLatencyProfile() => ActuatorLatencyProfile.Erm;
+    public float MaxTextureModulationHz => 0f;
     public IReadOnlyList<ActuatorDefinition> GetActuatorTopology() => _topology;
 
     public bool Initialize()
@@ -335,6 +369,9 @@ public sealed class TrueGearBleBridge : IHardwareBridge
     }
 
     public void SubmitFrame(ReadOnlySpan<float> actuatorGains, EmsFrameParameters? ems = null)
+        => SubmitFrame(actuatorGains, ems, VibroFrameHints.Default);
+
+    public void SubmitFrame(ReadOnlySpan<float> actuatorGains, EmsFrameParameters? ems, in VibroFrameHints hints)
     {
         if (_disposed || !IsConnected || _pendingEmergencyStop)
             return;
@@ -342,16 +379,40 @@ public sealed class TrueGearBleBridge : IHardwareBridge
         bool shouldWake = false;
         lock (_txLock)
         {
+            if (!_hasNewMotorData)
+            {
+                Array.Clear(_peakMotorGains);
+                Array.Clear(_latestMotorGains);
+                ResetWindowHintsLocked();
+            }
+
             int torsoCount = Math.Min(40, actuatorGains.Length);
+            bool incomingNonZero = false;
+            float frameMaxGain = 0f;
             for (int i = 0; i < torsoCount; i++)
             {
                 float gain = float.IsFinite(actuatorGains[i]) ? Math.Clamp(actuatorGains[i], 0f, 1f) : 0f;
-                if (gain > _currentMotorGains[i])
-                    _currentMotorGains[i] = gain;
+                if (gain > 0.01f) incomingNonZero = true;
+                if (gain > frameMaxGain) frameMaxGain = gain;
+                if (gain > _peakMotorGains[i])
+                    _peakMotorGains[i] = gain;
+                _latestMotorGains[i] = gain;
+            }
+            if (torsoCount < 40)
+            {
+                Array.Clear(_latestMotorGains, torsoCount, 40 - torsoCount);
             }
 
-            _hasNewMotorData = true;
-            shouldWake = true;
+            if (frameMaxGain > 0.004f)
+            {
+                LatchWindowHintsLocked(in hints, frameMaxGain);
+            }
+
+            if (incomingNonZero || (_hasActiveLastSentMotors && !_pendingZeroAfterHold))
+            {
+                _hasNewMotorData = true;
+                shouldWake = true;
+            }
 
             float leftGain = actuatorGains.Length > 40 && float.IsFinite(actuatorGains[40])
                 ? Math.Clamp(actuatorGains[40], 0f, 1f)
@@ -380,49 +441,75 @@ public sealed class TrueGearBleBridge : IHardwareBridge
                 bool triggerLeft = leftEdge && dtLeftMs >= _options.MinEmsRetriggerMs;
                 bool triggerRight = rightEdge && dtRightMs >= _options.MinEmsRetriggerMs;
 
-                if (triggerLeft || triggerRight)
+                float maxMa = float.IsFinite(validEms.MaxCurrentMa) ? validEms.MaxCurrentMa : 0f;
+                // Linear EMS strength from SafetyGuard-validated current (avoids quadratic gain*energy scaling)
+                float safetyScale = Math.Clamp(maxMa / 80.0f, 0f, 1f);
+                byte strength = (byte)Math.Clamp((int)MathF.Round(safetyScale * 100f), 0, 100);
+                ushort current = TrueGearBlePacketEncoder.CalculateEmsCurrent(strength, emsSlider, EmsBasePower);
+                float activePeakArm = MathF.Max(leftGain > 0.05f ? leftGain : 0f, rightGain > 0.05f ? rightGain : 0f);
+
+                bool hasPendingEms = _pendingEmsFrame != null;
+                bool updatePendingAttackPeak = hasPendingEms && current > 0 && activePeakArm > 0.05f &&
+                    (current > _pendingEmsCurrent ||
+                     activePeakArm > _pendingEmsPeakArm + 0.02f ||
+                     (leftGain > 0.05f && !_pendingEmsLeftArm) ||
+                     (rightGain > 0.05f && !_pendingEmsRightArm));
+
+                if ((triggerLeft || triggerRight || updatePendingAttackPeak) && current > 0)
                 {
-                    float peakArm = MathF.Max(triggerLeft ? leftGain : 0f, triggerRight ? rightGain : 0f);
-                    float maxMa = float.IsFinite(validEms.MaxCurrentMa) ? validEms.MaxCurrentMa : 0f;
-                    float safetyScale = Math.Clamp(maxMa / 80.0f, 0f, 1f);
-                    byte strength = (byte)Math.Clamp((int)MathF.Round(peakArm * safetyScale * 100f), 0, 100);
-                    ushort current = TrueGearBlePacketEncoder.CalculateEmsCurrent(strength, emsSlider, EmsBasePower);
+                    bool sendLeft = triggerLeft || (hasPendingEms && _pendingEmsLeftArm) || (updatePendingAttackPeak && leftGain > 0.05f);
+                    bool sendRight = triggerRight || (hasPendingEms && _pendingEmsRightArm) || (updatePendingAttackPeak && rightGain > 0.05f);
 
-                    if (current > 0)
+                    double dtMs = (triggerLeft || triggerRight)
+                        ? Math.Min(triggerLeft ? dtLeftMs : 1000.0, triggerRight ? dtRightMs : 1000.0)
+                        : _pendingEmsDtMs;
+
+                    if (triggerLeft)
                     {
-                        double dtMs = Math.Min(triggerLeft ? dtLeftMs : 1000.0, triggerRight ? dtRightMs : 1000.0);
-                        if (triggerLeft)
-                        {
-                            _lastArmLeftTicks = now;
-                            _leftArmGateOpen = true;
-                        }
-                        if (triggerRight)
-                        {
-                            _lastArmRightTicks = now;
-                            _rightArmGateOpen = true;
-                        }
-
-                        ushort endMs = dtMs < 150.0 ? (ushort)110 : (ushort)(140 + (strength * 80) / 100);
-                        byte startPct = dtMs < 150.0 ? (byte)45 : (byte)35;
-
-                        _pendingEmsFrame = TrueGearBlePacketEncoder.EncodeArmEmsFrame(
-                            current,
-                            triggerLeft,
-                            triggerRight,
-                            TrueGearBleEmsType.FadeIn,
-                            startMs: 0,
-                            endMs: endMs,
-                            interval: 2,
-                            startPercent: startPct);
-                        _txStage = SendWakeBeforeEms ? TxStage.Wake : TxStage.Ems;
-                        shouldWake = true;
+                        _lastArmLeftTicks = now;
+                        _leftArmGateOpen = true;
                     }
+                    if (triggerRight)
+                    {
+                        _lastArmRightTicks = now;
+                        _rightArmGateOpen = true;
+                    }
+
+                    ushort effectiveCurrent = (hasPendingEms && !triggerLeft && !triggerRight)
+                        ? Math.Max(current, _pendingEmsCurrent)
+                        : current;
+                    ushort endMs = dtMs < 150.0 ? (ushort)110 : (ushort)(140 + (strength * 80) / 100);
+                    byte startPct = dtMs < 150.0 ? (byte)45 : (byte)35;
+
+                    _pendingEmsFrame = TrueGearBlePacketEncoder.EncodeArmEmsFrame(
+                        effectiveCurrent,
+                        sendLeft,
+                        sendRight,
+                        TrueGearBleEmsType.FadeIn,
+                        startMs: 0,
+                        endMs: endMs,
+                        interval: 2,
+                        startPercent: startPct);
+                    _pendingEmsCurrent = effectiveCurrent;
+                    _pendingEmsPeakArm = MathF.Max(_pendingEmsPeakArm, activePeakArm);
+                    _pendingEmsLeftArm = sendLeft;
+                    _pendingEmsRightArm = sendRight;
+                    _pendingEmsDtMs = dtMs;
+
+                    if (!hasPendingEms || _txStage == TxStage.Idle)
+                    {
+                        bool isColdChannel = SendWakeBeforeEms &&
+                            !_hasActiveLastSentMotors &&
+                            (_lastVibroSendTicks == 0 ||
+                             (now - _lastVibroSendTicks) * 1000.0 / Stopwatch.Frequency >= _options.EmsColdWakeThresholdMs);
+                        _txStage = isColdChannel ? TxStage.Wake : TxStage.Ems;
+                    }
+                    shouldWake = true;
                 }
             }
             else
             {
-                _pendingEmsFrame = null;
-                _txStage = TxStage.Idle;
+                ClearPendingEmsLocked();
             }
 
             _prevLeftArmGain = leftGain;
@@ -487,16 +574,22 @@ public sealed class TrueGearBleBridge : IHardwareBridge
     {
         lock (_txLock)
         {
-            Array.Clear(_currentMotorGains);
+            Array.Clear(_peakMotorGains);
+            Array.Clear(_latestMotorGains);
+            Array.Clear(_inflightPeakGains);
+            Array.Clear(_inflightLatestGains);
             Array.Clear(_lastSentMotorGains);
+            Array.Clear(_motorStoppedSinceTicks);
             _pendingTestFrames.Clear();
             _hasNewMotorData = false;
             _hasActiveLastSentMotors = false;
             _vibroBurstStartTicks = 0;
+            _lastVibroSendTicks = 0;
+            _burstActiveBraking = false;
             _pendingZeroAfterHold = false;
             _pendingForceZeroShake = false;
-            _txStage = TxStage.Idle;
-            _pendingEmsFrame = null;
+            ResetWindowHintsLocked();
+            ClearPendingEmsLocked();
             _prevLeftArmGain = 0f;
             _prevRightArmGain = 0f;
             _leftArmGateOpen = false;
@@ -667,7 +760,7 @@ public sealed class TrueGearBleBridge : IHardwareBridge
                     continue;
                 }
 
-                // 3. Flow-control (35 ms) / refresh (80 ms) / ERM hold (95 ms) / fair ERM-EMS alternation
+                // 3. Flow-control (35 ms) / refresh (80 ms) / ERM hold / fair ERM-EMS alternation
                 long now = Stopwatch.GetTimestamp();
                 double elapsedMs = _lastSendTicks == 0
                     ? _options.RefreshIntervalMs
@@ -676,15 +769,26 @@ public sealed class TrueGearBleBridge : IHardwareBridge
                 if (readyToTx && elapsedMs >= _options.FlowControlMs)
                 {
                     byte[]? frameToSend = null;
+                    PreparedFrameKind frameKind = PreparedFrameKind.None;
+                    bool inflightActiveBraking = false;
+                    float inflightPeakSharpness = 0.5f;
+                    bool inflightForceZero = false;
+                    byte[]? inflightEmsFrame = null;
+                    ushort inflightEmsCurrent = 0;
+                    float inflightEmsPeakArm = 0f;
+                    bool inflightEmsLeft = false;
+                    bool inflightEmsRight = false;
+                    double inflightEmsDtMs = 0.0;
 
                     lock (_txLock)
                     {
                         bool vibroChanged = false;
                         bool vibroAllZero = true;
+                        double effectiveMinErmHoldMs = GetEffectiveMinErmHoldMsLocked();
                         double burstElapsedMs = _vibroBurstStartTicks == 0
-                            ? _options.MinErmHoldMs
+                            ? effectiveMinErmHoldMs
                             : (now - _vibroBurstStartTicks) * 1000.0 / Stopwatch.Frequency;
-                        bool ermHoldExpired = burstElapsedMs >= _options.MinErmHoldMs;
+                        bool ermHoldExpired = burstElapsedMs >= effectiveMinErmHoldMs;
                         bool dueToZeroAfterHold = _pendingZeroAfterHold && _hasActiveLastSentMotors && ermHoldExpired;
                         bool forceZeroNow = _pendingForceZeroShake && _hasActiveLastSentMotors;
 
@@ -692,8 +796,10 @@ public sealed class TrueGearBleBridge : IHardwareBridge
                         {
                             for (int i = 0; i < 40; i++)
                             {
-                                if (MathF.Abs(_currentMotorGains[i] - _lastSentMotorGains[i]) > 0.02f) vibroChanged = true;
-                                if (_currentMotorGains[i] > 0.01f) vibroAllZero = false;
+                                float peak = _peakMotorGains[i];
+                                if (MathF.Abs(peak - _lastSentMotorGains[i]) > 0.02f) vibroChanged = true;
+                                if (peak > 0.05f && (peak - _latestMotorGains[i]) > 0.05f) vibroChanged = true;
+                                if (peak > 0.01f) vibroAllZero = false;
                             }
                         }
 
@@ -710,15 +816,20 @@ public sealed class TrueGearBleBridge : IHardwareBridge
                         if (_txStage == TxStage.Wake)
                         {
                             frameToSend = TrueGearBlePacketEncoder.EncodeWakeFrame();
+                            frameKind = PreparedFrameKind.Wake;
                             _txStage = TxStage.Ems;
-                            _lastTxWasVibro = false;
                         }
                         else if (emsReady && (!vibroReady || vibroAllZero || _lastTxWasVibro))
                         {
                             frameToSend = _pendingEmsFrame;
-                            _pendingEmsFrame = null;
-                            _txStage = TxStage.Idle;
-                            _lastTxWasVibro = false;
+                            frameKind = PreparedFrameKind.Ems;
+                            inflightEmsFrame = _pendingEmsFrame;
+                            inflightEmsCurrent = _pendingEmsCurrent;
+                            inflightEmsPeakArm = _pendingEmsPeakArm;
+                            inflightEmsLeft = _pendingEmsLeftArm;
+                            inflightEmsRight = _pendingEmsRightArm;
+                            inflightEmsDtMs = _pendingEmsDtMs;
+                            ClearPendingEmsLocked();
                         }
                         else if (_hasNewMotorData || elapsedMs >= _options.RefreshIntervalMs || dueToZeroAfterHold || forceZeroNow)
                         {
@@ -727,24 +838,61 @@ public sealed class TrueGearBleBridge : IHardwareBridge
                                 if (vibroAllZero || forceZeroNow || VestIntensityPct == 0)
                                 {
                                     frameToSend = TrueGearBlePacketEncoder.EncodeZeroShakeFrame();
-                                    _hasActiveLastSentMotors = false;
-                                    _vibroBurstStartTicks = 0;
+                                    frameKind = PreparedFrameKind.ZeroShake;
+                                    inflightForceZero = forceZeroNow;
+                                    Array.Copy(_peakMotorGains, _inflightPeakGains, 40);
+                                    Array.Copy(_latestMotorGains, _inflightLatestGains, 40);
+                                    Array.Clear(_peakMotorGains);
+                                    Array.Clear(_latestMotorGains);
+                                    ResetWindowHintsLocked();
                                     _pendingZeroAfterHold = false;
                                     _pendingForceZeroShake = false;
-                                    _lastTxWasVibro = false;
                                 }
                                 else
                                 {
-                                    frameToSend = TrueGearBlePacketEncoder.EncodeSingleVibroFrame(_currentMotorGains, VestIntensityPct);
-                                    if (!_hasActiveLastSentMotors)
-                                        _vibroBurstStartTicks = now;
-                                    _hasActiveLastSentMotors = true;
-                                    _pendingZeroAfterHold = false;
-                                    _lastTxWasVibro = true;
-                                }
+                                    Array.Copy(_peakMotorGains, _inflightPeakGains, 40);
+                                    Array.Copy(_latestMotorGains, _inflightLatestGains, 40);
+                                    inflightActiveBraking = _windowHasHints && _windowActiveBraking;
+                                    inflightPeakSharpness = _windowHasHints ? _windowPeakSharpness : 0.5f;
 
-                                Array.Copy(_currentMotorGains, _lastSentMotorGains, 40);
-                                Array.Clear(_currentMotorGains);
+                                    int peakIdx = -1;
+                                    float peakMax = 0f;
+                                    for (int i = 0; i < 40; i++)
+                                    {
+                                        if (_inflightPeakGains[i] > peakMax)
+                                        {
+                                            peakMax = _inflightPeakGains[i];
+                                            peakIdx = i;
+                                        }
+                                    }
+
+                                    bool isColdStart = peakIdx >= 0 && IsMotorColdLocked(peakIdx, now);
+                                    float startGainOverride = -1f;
+                                    if (isColdStart && peakMax >= ErmKickstartHelper.DefaultMinGainForKickstart)
+                                    {
+                                        float boosted = ErmKickstartHelper.ApplyColdStartBoost(
+                                            peakMax,
+                                            isColdStart: true,
+                                            inflightPeakSharpness,
+                                            _options.KickstartMaxBoost);
+                                        if (boosted > peakMax + 0.001f)
+                                            startGainOverride = boosted;
+                                    }
+
+                                    frameToSend = TrueGearBlePacketEncoder.EncodeSingleVibroFrame(
+                                        _inflightPeakGains,
+                                        _inflightLatestGains,
+                                        VestIntensityPct,
+                                        activationFloorRatio: _options.ActivationFloorRatio,
+                                        activeBraking: inflightActiveBraking,
+                                        startGainOverride: startGainOverride);
+                                    frameKind = PreparedFrameKind.Vibro;
+
+                                    Array.Clear(_peakMotorGains);
+                                    Array.Clear(_latestMotorGains);
+                                    ResetWindowHintsLocked();
+                                    _pendingZeroAfterHold = false;
+                                }
                             }
 
                             _hasNewMotorData = false;
@@ -753,7 +901,111 @@ public sealed class TrueGearBleBridge : IHardwareBridge
 
                     if (frameToSend != null)
                     {
-                        await SendFrameAsync(frameToSend, ct).ConfigureAwait(false);
+                        bool written = await SendFrameAsync(frameToSend, ct).ConfigureAwait(false);
+                        long sentAt = Stopwatch.GetTimestamp();
+
+                        lock (_txLock)
+                        {
+                            if (written)
+                            {
+                                switch (frameKind)
+                                {
+                                    case PreparedFrameKind.Wake:
+                                        _lastTxWasVibro = false;
+                                        break;
+                                    case PreparedFrameKind.Ems:
+                                        _lastTxWasVibro = false;
+                                        break;
+                                    case PreparedFrameKind.ZeroShake:
+                                        _hasActiveLastSentMotors = false;
+                                        _vibroBurstStartTicks = 0;
+                                        _burstActiveBraking = false;
+                                        _lastTxWasVibro = false;
+                                        Array.Clear(_lastSentMotorGains);
+                                        for (int i = 0; i < 40; i++)
+                                        {
+                                            if (_motorStoppedSinceTicks[i] == -1)
+                                                _motorStoppedSinceTicks[i] = sentAt;
+                                        }
+                                        break;
+                                    case PreparedFrameKind.Vibro:
+                                        if (!_hasActiveLastSentMotors)
+                                        {
+                                            _vibroBurstStartTicks = sentAt;
+                                            _burstActiveBraking = inflightActiveBraking;
+                                        }
+                                        else
+                                        {
+                                            _burstActiveBraking |= inflightActiveBraking;
+                                        }
+                                        _hasActiveLastSentMotors = true;
+                                        _lastTxWasVibro = true;
+                                        _lastVibroSendTicks = sentAt;
+                                        Array.Copy(_inflightPeakGains, _lastSentMotorGains, 40);
+                                        for (int i = 0; i < 40; i++)
+                                        {
+                                            if (_inflightLatestGains[i] > 0.02f)
+                                                _motorStoppedSinceTicks[i] = -1;
+                                            else if (_inflightPeakGains[i] > 0.02f || _motorStoppedSinceTicks[i] == -1)
+                                                _motorStoppedSinceTicks[i] = sentAt;
+                                        }
+                                        break;
+                                }
+                            }
+                            else
+                            {
+                                switch (frameKind)
+                                {
+                                    case PreparedFrameKind.Wake:
+                                        if (_txStage == TxStage.Ems && _pendingEmsFrame != null)
+                                            _txStage = TxStage.Wake;
+                                        break;
+                                    case PreparedFrameKind.Ems:
+                                        if (_pendingEmsFrame == null && inflightEmsFrame != null)
+                                        {
+                                            _pendingEmsFrame = inflightEmsFrame;
+                                            _pendingEmsCurrent = inflightEmsCurrent;
+                                            _pendingEmsPeakArm = inflightEmsPeakArm;
+                                            _pendingEmsLeftArm = inflightEmsLeft;
+                                            _pendingEmsRightArm = inflightEmsRight;
+                                            _pendingEmsDtMs = inflightEmsDtMs;
+                                            _txStage = TxStage.Ems;
+                                        }
+                                        break;
+                                    case PreparedFrameKind.ZeroShake:
+                                        if (_hasActiveLastSentMotors)
+                                        {
+                                            if (inflightForceZero || VestIntensityPct == 0)
+                                                _pendingForceZeroShake = true;
+                                            else
+                                                _pendingZeroAfterHold = true;
+                                            _hasNewMotorData = true;
+                                        }
+                                        break;
+                                    case PreparedFrameKind.Vibro:
+                                        for (int i = 0; i < 40; i++)
+                                        {
+                                            if (_inflightPeakGains[i] > _peakMotorGains[i])
+                                                _peakMotorGains[i] = _inflightPeakGains[i];
+                                        }
+                                        if (!_hasNewMotorData)
+                                        {
+                                            Array.Copy(_inflightLatestGains, _latestMotorGains, 40);
+                                            _windowHasHints = true;
+                                            _windowActiveBraking |= inflightActiveBraking;
+                                            if (inflightPeakSharpness > _windowPeakSharpness)
+                                                _windowPeakSharpness = inflightPeakSharpness;
+                                        }
+                                        _hasNewMotorData = true;
+                                        break;
+                                }
+                            }
+                        }
+
+                        if (!written && _isConnected && _transport.IsConnected)
+                        {
+                            await Task.Delay(10, ct).ConfigureAwait(false);
+                        }
                     }
                 }
 
@@ -769,8 +1021,9 @@ public sealed class TrueGearBleBridge : IHardwareBridge
                     hasActive = _hasActiveLastSentMotors;
                     if (hasActive && _pendingZeroAfterHold && _vibroBurstStartTicks != 0)
                     {
+                        double effectiveMinErmHoldMs = GetEffectiveMinErmHoldMsLocked();
                         double elapsedHold = (afterNow - _vibroBurstStartTicks) * 1000.0 / Stopwatch.Frequency;
-                        remainingErmHoldMs = Math.Max(0.0, _options.MinErmHoldMs - elapsedHold);
+                        remainingErmHoldMs = Math.Max(0.0, effectiveMinErmHoldMs - elapsedHold);
                         if (remainingErmHoldMs <= 0.0)
                             hasPending = true;
                     }
@@ -808,7 +1061,7 @@ public sealed class TrueGearBleBridge : IHardwareBridge
         }
     }
 
-    private async Task SendFrameAsync(byte[] frame, CancellationToken ct)
+    private async Task<bool> SendFrameAsync(byte[] frame, CancellationToken ct)
     {
         bool written = await WritePayloadWithTimeoutAsync(frame, ct).ConfigureAwait(false);
         if (written)
@@ -819,6 +1072,70 @@ public sealed class TrueGearBleBridge : IHardwareBridge
                 LastSentVibroIntensity = frame[9];
             }
         }
+        return written;
+    }
+
+    private double GetEffectiveMinErmHoldMsLocked()
+        => _burstActiveBraking
+            ? Math.Min(_options.MinErmHoldMs, _options.ActiveBrakingMinErmHoldMs)
+            : _options.MinErmHoldMs;
+
+    private bool IsMotorColdLocked(int motorIndex, long nowTicks)
+    {
+        long stoppedTicks = _motorStoppedSinceTicks[motorIndex];
+        if (stoppedTicks == 0)
+            return true;
+        if (stoppedTicks < 0)
+            return false;
+
+        double idleMs = (nowTicks - stoppedTicks) * 1000.0 / Stopwatch.Frequency;
+        return idleMs >= _options.KickstartColdIdleMs;
+    }
+
+    private void LatchWindowHintsLocked(in VibroFrameHints hints, float frameMaxGain)
+    {
+        float safeSharpness = float.IsFinite(hints.PeakSharpness) ? Math.Clamp(hints.PeakSharpness, 0f, 1f) : 0.5f;
+        float safeFreq = float.IsFinite(hints.DominantFreqHz) ? Math.Max(0f, hints.DominantFreqHz) : 0f;
+
+        if (!_windowHasHints)
+        {
+            _windowHasHints = true;
+            _windowActiveBraking = hints.ActiveBraking;
+            _windowPeakSharpness = safeSharpness;
+            _windowDominantFreqHz = safeFreq;
+            _windowDominantPeakGain = frameMaxGain;
+        }
+        else
+        {
+            _windowActiveBraking |= hints.ActiveBraking;
+            if (safeSharpness > _windowPeakSharpness)
+                _windowPeakSharpness = safeSharpness;
+            if (frameMaxGain >= _windowDominantPeakGain)
+            {
+                _windowDominantPeakGain = frameMaxGain;
+                _windowDominantFreqHz = safeFreq;
+            }
+        }
+    }
+
+    private void ResetWindowHintsLocked()
+    {
+        _windowHasHints = false;
+        _windowActiveBraking = false;
+        _windowPeakSharpness = 0.5f;
+        _windowDominantFreqHz = 0f;
+        _windowDominantPeakGain = 0f;
+    }
+
+    private void ClearPendingEmsLocked()
+    {
+        _pendingEmsFrame = null;
+        _pendingEmsCurrent = 0;
+        _pendingEmsPeakArm = 0f;
+        _pendingEmsLeftArm = false;
+        _pendingEmsRightArm = false;
+        _pendingEmsDtMs = 0.0;
+        _txStage = TxStage.Idle;
     }
 
     private async Task<bool> WritePayloadWithTimeoutAsync(byte[] payload, CancellationToken ct)
@@ -861,16 +1178,22 @@ public sealed class TrueGearBleBridge : IHardwareBridge
 
         lock (_txLock)
         {
-            Array.Clear(_currentMotorGains);
+            Array.Clear(_peakMotorGains);
+            Array.Clear(_latestMotorGains);
+            Array.Clear(_inflightPeakGains);
+            Array.Clear(_inflightLatestGains);
             Array.Clear(_lastSentMotorGains);
+            Array.Clear(_motorStoppedSinceTicks);
             _pendingTestFrames.Clear();
             _hasNewMotorData = false;
             _hasActiveLastSentMotors = false;
             _vibroBurstStartTicks = 0;
+            _lastVibroSendTicks = 0;
+            _burstActiveBraking = false;
             _pendingZeroAfterHold = false;
             _pendingForceZeroShake = false;
-            _txStage = TxStage.Idle;
-            _pendingEmsFrame = null;
+            ResetWindowHintsLocked();
+            ClearPendingEmsLocked();
         }
 
         if (wasConnected)

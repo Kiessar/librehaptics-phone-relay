@@ -211,6 +211,58 @@ namespace LibreHaptics.Common.ABI
         }
 
         /// <summary>
+        /// Creates a C.2 ballistic Penetration trajectory packet with a normalized exit direction vector,
+        /// penetration depth [0..1], and exit energy [0..2], leaving union bytes 0x38..0x3F zeroed.
+        /// </summary>
+        public static LH_EventPacket CreatePenetration(
+            Vector3 entryPosition,
+            Vector3 exitDirection,
+            float penetrationDepth,
+            float exitEnergy,
+            float spreadRadius = 0.16f,
+            LH_BusID bus = LH_BusID.CriticalImpact,
+            LH_ZoneHint zone = LH_ZoneHint.Torso,
+            LH_Flags flags = LH_Flags.ActiveBraking)
+        {
+            float safeX = float.IsFinite(entryPosition.X) ? entryPosition.X : 0f;
+            float safeY = float.IsFinite(entryPosition.Y) ? entryPosition.Y : 0f;
+            float safeZ = float.IsFinite(entryPosition.Z) ? entryPosition.Z : 1.0f;
+
+            Vector3 fallbackDir = new(0f, 0f, safeZ < 0f ? 1.0f : -1.0f);
+            bool validDir = float.IsFinite(exitDirection.X) &&
+                            float.IsFinite(exitDirection.Y) &&
+                            float.IsFinite(exitDirection.Z);
+            Vector3 normalizedDir = validDir && exitDirection.LengthSquared() > 1e-6f
+                ? Vector3.Normalize(exitDirection)
+                : fallbackDir;
+
+            float safeSpread = float.IsFinite(spreadRadius) ? Math.Clamp(spreadRadius, 0.01f, 2.50f) : 0.16f;
+            float safeDepth = float.IsFinite(penetrationDepth) ? Math.Clamp(penetrationDepth, 0f, 1f) : 0f;
+            float safeExitEnergy = float.IsFinite(exitEnergy) ? Math.Clamp(exitEnergy, 0f, 2f) : 0f;
+
+            var packet = new LH_EventPacket
+            {
+                target_display_time_ns = 0,
+                sequence_id = 0,
+                bus_id = bus,
+                payload_type = LH_PayloadType.Parametric,
+                zone_hint = zone,
+                flags = flags | LH_Flags.Penetration,
+                entry_pos_x = safeX,
+                entry_pos_y = safeY,
+                entry_pos_z = safeZ,
+                spread_radius = safeSpread
+            };
+            packet.ClearHapticUnion();
+            packet.exit_dir_x = normalizedDir.X;
+            packet.exit_dir_y = normalizedDir.Y;
+            packet.exit_dir_z = normalizedDir.Z;
+            packet.penetration_depth = safeDepth;
+            packet.exit_energy = safeExitEnergy;
+            return packet;
+        }
+
+        /// <summary>
         /// Fabryka tworząca pakiet zatrzymania aktywnych i oczekujących głosów po 32-bitowym hashu <paramref name="effectHash"/> (ABI v1.1+).
         /// </summary>
         public static LH_EventPacket CreateStopByHash(uint effectHash, bool asControlPacket = false)

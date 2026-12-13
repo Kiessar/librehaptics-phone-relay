@@ -193,7 +193,7 @@ public sealed class BluezGattTransport : IBleGattTransport
             if (!_connected)
                 return false;
 
-            return await _session.WriteCharacteristicCommandAsync(charPath, payload.ToArray(), ct).ConfigureAwait(false);
+            return await _session.WriteCharacteristicCommandAsync(charPath, payload, ct).ConfigureAwait(false);
         }
         catch
         {

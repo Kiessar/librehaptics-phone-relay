@@ -25,6 +25,8 @@ public sealed class LoomMixer
     public const double DuckHoldMs = 80.0;
     public const double DuckReleaseMs = 150.0;
     public const float CullThreshold = 0.005f;
+    public const float SoftClipKnee = 0.80f;
+    public const float SoftClipHeadroom = 1.0f - SoftClipKnee; // 0.20f
 
     private readonly object _lock = new();
     private readonly LoomLiteBusState[] _buses = new LoomLiteBusState[BusCount];
@@ -81,17 +83,22 @@ public sealed class LoomMixer
     }
 
     /// <summary>
-    /// Wyzwala sidechain ducking przy uderzeniu na szynie CriticalImpact (0):
-    /// tłumi szyny Environment (2) i PlayerVitals (3) o -24 dB (80 ms hold + 150 ms release).
+    /// Triggers sidechain ducking on a CriticalImpact (0) hit when post-bus-gain energy exceeds
+    /// <see cref="DuckTriggerThreshold"/>: attenuates Environment (2) and PlayerVitals (3) by -24 dB
+    /// (80 ms hold + 150 ms release). Muted or low-gain CriticalImpact buses do not trigger ducking.
     /// </summary>
     public void NotifyPacket(LH_BusID bus, float intensity)
     {
-        if (bus == LH_BusID.CriticalImpact && float.IsFinite(intensity) && intensity > DuckTriggerThreshold)
+        if (bus == LH_BusID.CriticalImpact && float.IsFinite(intensity))
         {
             lock (_lock)
             {
-                TriggerDuckLocked(LH_BusID.Environment);
-                TriggerDuckLocked(LH_BusID.PlayerVitals);
+                float scaledIntensity = intensity * _buses[(int)LH_BusID.CriticalImpact].Gain;
+                if (scaledIntensity > DuckTriggerThreshold)
+                {
+                    TriggerDuckLocked(LH_BusID.Environment);
+                    TriggerDuckLocked(LH_BusID.PlayerVitals);
+                }
             }
         }
     }
@@ -175,16 +182,18 @@ public sealed class LoomMixer
     }
 
     /// <summary>
-    /// Nieliniowy limiter nasycenia tanh (soft-clipping do przedziału [0..1]).
+    /// C1-continuous soft-clipper with a linear passband up to <see cref="SoftClipKnee"/> (0.80)
+    /// and smooth hyperbolic-tangent saturation into [0.80 .. 1.0) above the knee.
     /// </summary>
     public static float SoftClip(float value)
     {
         if (!float.IsFinite(value) || value <= 0f) return 0f;
-        return MathF.Tanh(value);
+        if (value <= SoftClipKnee) return value;
+        return SoftClipKnee + SoftClipHeadroom * MathF.Tanh((value - SoftClipKnee) / SoftClipHeadroom);
     }
 
     /// <summary>
-    /// Nakłada soft-clipping tanh na cały bufor wyjściowy aktuatorów.
+    /// Applies the C1 knee soft-clipper across the entire actuator output buffer.
     /// </summary>
     public static void ApplySoftClip(Span<float> actuatorBuffer)
     {
@@ -196,11 +205,14 @@ public sealed class LoomMixer
 
     public void ResetDucking()
     {
-        for (int i = 0; i < BusCount; i++)
+        lock (_lock)
         {
-            _buses[i].DuckAttenuation = 1.0f;
-            _buses[i].DuckHoldRemainingMs = 0.0;
-            _buses[i].DuckReleaseRemainingMs = 0.0;
+            for (int i = 0; i < BusCount; i++)
+            {
+                _buses[i].DuckAttenuation = 1.0f;
+                _buses[i].DuckHoldRemainingMs = 0.0;
+                _buses[i].DuckReleaseRemainingMs = 0.0;
+            }
         }
     }
 }

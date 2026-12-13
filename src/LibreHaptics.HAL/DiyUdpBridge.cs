@@ -78,6 +78,7 @@ public sealed class DiyUdpBridge : IHardwareBridge
     }
 
     public ActuatorLatencyProfile GetLatencyProfile() => new(5.0f, 12.0f, false);
+    public float MaxTextureModulationHz => 12f;
     public IReadOnlyList<ActuatorDefinition> GetActuatorTopology() => _topology;
 
     public bool Initialize()

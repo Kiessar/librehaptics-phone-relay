@@ -2,15 +2,36 @@ using System;
 using System.Collections.Generic;
 using System.Numerics;
 using LibreHaptics.Common.ABI;
+using LibreHaptics.Common.Coordinates;
 
 namespace LibreHaptics.Loom.HVBAP
 {
     /// <summary>
-    /// Współdzielona biblioteka geometrii aktuatorów sprzętu haptycznego w układzie TCS (bez zależności UI).
-    /// Używana przez LibreHapticsCreator (Viewport 3D / Tryb Prosty), CLI oraz serwer MCP.
+    /// Single Source of Truth for canonical haptic hardware actuator topologies in TCS coordinates.
+    /// Shared across Loom, HAL, Creator 3D viewport overlays, legacy converters, CLI, and MCP.
     /// </summary>
     public static class HardwareTopologyPresets
     {
+        public static readonly float[] Torso4x5ColsX = { -0.75f, -0.25f, 0.25f, 0.75f };
+        public static readonly float[] Torso4x5RowsY = { 0.80f, 0.40f, 0.00f, -0.40f, -0.80f };
+
+        public static readonly float[] Torso2x4ColsX = { -0.75f, -0.25f, 0.25f, 0.75f };
+        public static readonly float[] Torso2x4RowsY = { 0.45f, -0.45f };
+
+        public static readonly float[] TactalColsX = { -0.60f, -0.36f, -0.12f, 0.12f, 0.36f, 0.60f };
+        public const float TactalY = 1.35f;
+        public const float TactalZ = 1.0f;
+
+        public const float TrueGearArmEmsX = 1.40f;
+        public const float TrueGearArmEmsY = 0.35f;
+        public const float TrueGearArmEmsZ = 0.25f;
+
+        public const float TactosyArmX = 1.40f;
+        public static readonly float[] TactosyArmRowsY = { 0.45f, 0.35f, 0.25f };
+        public const float TactosyArmZ = 0.25f;
+        public const float Tactosy2InnerZ = 0.30f;
+        public const float Tactosy2OuterZ = 0.20f;
+
         public static readonly IReadOnlyList<string> AllOverlayIds = new[]
         {
             "bhaptics_x40",
@@ -25,7 +46,7 @@ namespace LibreHaptics.Loom.HVBAP
         };
 
         /// <summary>
-        /// Rozwiązuje identyfikator nakładki (z obsługą popularnych aliasów) na listę aktuatorów w przestrzeni TCS.
+        /// Resolves an overlay identifier (with common aliases) into canonical TCS actuator definitions.
         /// </summary>
         public static List<ActuatorDefinition> CreateById(string overlayId)
         {
@@ -46,41 +67,40 @@ namespace LibreHaptics.Loom.HVBAP
         }
 
         /// <summary>
-        /// bHaptics TactSuit X40: 40 aktuatorów (20 z przodu w siatce 4x5, 20 z tyłu w siatce 4x5).
+        /// bHaptics TactSuit X40: 40 actuators (20 front 4x5 grid at Z=+1.0, 20 back 4x5 grid at Z=-1.0).
         /// </summary>
         public static List<ActuatorDefinition> CreateBhapticsX40()
         {
             var list = new List<ActuatorDefinition>(40);
             int idx = 0;
 
-            float[] rowsY = { 0.70f, 0.35f, 0.0f, -0.35f, -0.70f };
-            float[] colsX = { -0.55f, -0.18f, 0.18f, 0.55f };
-
-            for (int r = 0; r < 5; r++)
+            for (int r = 0; r < Torso4x5RowsY.Length; r++)
             {
-                for (int c = 0; c < 4; c++)
+                for (int c = 0; c < Torso4x5ColsX.Length; c++)
                 {
                     list.Add(new ActuatorDefinition(
                         idx++,
                         "bhaptics_x40",
-                        $"X40_Front_R{r}C{c}",
-                        new Vector3(colsX[c], rowsY[r], 1.0f),
+                        $"Front_R{r}_C{c}",
+                        new Vector3(Torso4x5ColsX[c], Torso4x5RowsY[r], 1.0f),
                         LH_ZoneHint.Torso,
-                        isFront: true));
+                        isFront: true,
+                        isEms: false));
                 }
             }
 
-            for (int r = 0; r < 5; r++)
+            for (int r = 0; r < Torso4x5RowsY.Length; r++)
             {
-                for (int c = 0; c < 4; c++)
+                for (int c = 0; c < Torso4x5ColsX.Length; c++)
                 {
                     list.Add(new ActuatorDefinition(
                         idx++,
                         "bhaptics_x40",
-                        $"X40_Back_R{r}C{c}",
-                        new Vector3(colsX[c], rowsY[r], -1.0f),
+                        $"Back_R{r}_C{c}",
+                        new Vector3(Torso4x5ColsX[c], Torso4x5RowsY[r], -1.0f),
                         LH_ZoneHint.Torso,
-                        isFront: false));
+                        isFront: false,
+                        isEms: false));
                 }
             }
 
@@ -88,33 +108,40 @@ namespace LibreHaptics.Loom.HVBAP
         }
 
         /// <summary>
-        /// bHaptics TactSuit X16: 16 aktuatorów (8 z przodu w siatce 4x2, 8 z tyłu w siatce 4x2).
+        /// bHaptics TactSuit X16: 16 actuators (8 front 4x2 grid at Z=+1.0, 8 back 4x2 grid at Z=-1.0).
         /// </summary>
         public static List<ActuatorDefinition> CreateBhapticsX16()
         {
             var list = new List<ActuatorDefinition>(16);
             int idx = 0;
 
-            float[] rowsY = { 0.40f, -0.40f };
-            float[] colsX = { -0.55f, -0.18f, 0.18f, 0.55f };
-
-            for (int r = 0; r < 2; r++)
+            for (int r = 0; r < Torso2x4RowsY.Length; r++)
             {
-                for (int c = 0; c < 4; c++)
+                for (int c = 0; c < Torso2x4ColsX.Length; c++)
                 {
                     list.Add(new ActuatorDefinition(
-                        idx++, "bhaptics_x16", $"X16_Front_R{r}C{c}",
-                        new Vector3(colsX[c], rowsY[r], 1.0f), LH_ZoneHint.Torso, isFront: true));
+                        idx++,
+                        "bhaptics_x16",
+                        $"Front_R{r}_C{c}",
+                        new Vector3(Torso2x4ColsX[c], Torso2x4RowsY[r], 1.0f),
+                        LH_ZoneHint.Torso,
+                        isFront: true,
+                        isEms: false));
                 }
             }
 
-            for (int r = 0; r < 2; r++)
+            for (int r = 0; r < Torso2x4RowsY.Length; r++)
             {
-                for (int c = 0; c < 4; c++)
+                for (int c = 0; c < Torso2x4ColsX.Length; c++)
                 {
                     list.Add(new ActuatorDefinition(
-                        idx++, "bhaptics_x16", $"X16_Back_R{r}C{c}",
-                        new Vector3(colsX[c], rowsY[r], -1.0f), LH_ZoneHint.Torso, isFront: false));
+                        idx++,
+                        "bhaptics_x16",
+                        $"Back_R{r}_C{c}",
+                        new Vector3(Torso2x4ColsX[c], Torso2x4RowsY[r], -1.0f),
+                        LH_ZoneHint.Torso,
+                        isFront: false,
+                        isEms: false));
                 }
             }
 
@@ -122,69 +149,132 @@ namespace LibreHaptics.Loom.HVBAP
         }
 
         /// <summary>
-        /// OWO Skin: 10 stref elektrod EMS (Reguła Parzystości: Parzyste = Prawe, Nieparzyste = Lewe).
+        /// OWO Skin: 10 EMS electrode zones delegated to <see cref="TcsCoordinateSystem.GetOwoMuscleCoordinates"/>.
         /// </summary>
         public static List<ActuatorDefinition> CreateOwoSkin()
         {
-            return new List<ActuatorDefinition>
+            string[] names =
             {
-                new(0, "owo_skin", "Pectoral_R", new Vector3(0.40f, 0.45f, 1.0f), LH_ZoneHint.Torso, isFront: true, isEms: true),
-                new(1, "owo_skin", "Pectoral_L", new Vector3(-0.40f, 0.45f, 1.0f), LH_ZoneHint.Torso, isFront: true, isEms: true),
-                new(2, "owo_skin", "Abdominal_R", new Vector3(0.30f, -0.40f, 1.0f), LH_ZoneHint.Torso, isFront: true, isEms: true),
-                new(3, "owo_skin", "Abdominal_L", new Vector3(-0.30f, -0.40f, 1.0f), LH_ZoneHint.Torso, isFront: true, isEms: true),
-                new(4, "owo_skin", "Arm_R", new Vector3(1.20f, 0.30f, 0.20f), LH_ZoneHint.ArmRight, isFront: true, isEms: true),
-                new(5, "owo_skin", "Arm_L", new Vector3(-1.20f, 0.30f, 0.20f), LH_ZoneHint.ArmLeft, isFront: true, isEms: true),
-                new(6, "owo_skin", "Dorsal_R", new Vector3(0.40f, 0.45f, -1.0f), LH_ZoneHint.Torso, isFront: false, isEms: true),
-                new(7, "owo_skin", "Dorsal_L", new Vector3(-0.40f, 0.45f, -1.0f), LH_ZoneHint.Torso, isFront: false, isEms: true),
-                new(8, "owo_skin", "Lumbar_R", new Vector3(0.30f, -0.40f, -1.0f), LH_ZoneHint.Torso, isFront: false, isEms: true),
-                new(9, "owo_skin", "Lumbar_L", new Vector3(-0.30f, -0.40f, -1.0f), LH_ZoneHint.Torso, isFront: false, isEms: true),
+                "Pectoral_R", "Pectoral_L",
+                "Abdominal_R", "Abdominal_L",
+                "Arm_R", "Arm_L",
+                "Dorsal_R", "Dorsal_L",
+                "Lumbar_R", "Lumbar_L"
+            };
+
+            var list = new List<ActuatorDefinition>(10);
+            for (int i = 0; i < 10; i++)
+            {
+                var (pos, zone) = TcsCoordinateSystem.GetOwoMuscleCoordinates(i);
+                list.Add(new ActuatorDefinition(
+                    i,
+                    "owo_skin",
+                    names[i],
+                    pos.ToSystemVector3(),
+                    zone,
+                    isFront: pos.Z >= 0f,
+                    isEms: true));
+            }
+
+            return list;
+        }
+
+        /// <summary>
+        /// bHaptics Tactal: 6 forehead ERM motors arranged along the canonical eyebrow arc (Y=1.35, Z=1.0).
+        /// </summary>
+        public static List<ActuatorDefinition> CreateBhapticsTactal()
+        {
+            var list = new List<ActuatorDefinition>(TactalColsX.Length);
+            for (int i = 0; i < TactalColsX.Length; i++)
+            {
+                list.Add(new ActuatorDefinition(
+                    i,
+                    "bhaptics_tactal",
+                    $"Tactal_{i}",
+                    new Vector3(TactalColsX[i], TactalY, TactalZ),
+                    LH_ZoneHint.Head,
+                    isFront: true,
+                    isEms: false));
+            }
+            return list;
+        }
+
+        /// <summary>
+        /// Single-arm topology for 3-motor bHaptics Tactosy / TactSleeve bands (left or right forearm).
+        /// </summary>
+        public static List<ActuatorDefinition> CreateBhapticsTactosyArm(bool isLeft)
+        {
+            float x = isLeft ? -TactosyArmX : TactosyArmX;
+            var zone = isLeft ? LH_ZoneHint.ArmLeft : LH_ZoneHint.ArmRight;
+            string deviceId = isLeft ? "bhaptics_tactosy_left" : "bhaptics_tactosy_right";
+            string prefix = isLeft ? "Tactosy_L" : "Tactosy_R";
+
+            return new List<ActuatorDefinition>(3)
+            {
+                new(0, deviceId, $"{prefix}_Upper", new Vector3(x, TactosyArmRowsY[0], TactosyArmZ), zone, isFront: true, isEms: false),
+                new(1, deviceId, $"{prefix}_Mid",   new Vector3(x, TactosyArmRowsY[1], TactosyArmZ), zone, isFront: true, isEms: false),
+                new(2, deviceId, $"{prefix}_Lower", new Vector3(x, TactosyArmRowsY[2], TactosyArmZ), zone, isFront: true, isEms: false),
             };
         }
 
         /// <summary>
-        /// bHaptics Tactal: 6 aktuatorów na czole (opaska głowy).
+        /// Single-arm topology for 6-motor bHaptics Tactosy2 for Arms (2 columns x 3 rows on left or right forearm).
         /// </summary>
-        public static List<ActuatorDefinition> CreateBhapticsTactal()
+        public static List<ActuatorDefinition> CreateBhapticsTactosy2Arm(bool isLeft)
         {
-            var list = new List<ActuatorDefinition>(6);
-            float[] xs = { -0.20f, -0.12f, -0.04f, 0.04f, 0.12f, 0.20f };
-            for (int i = 0; i < 6; i++)
+            float baseX = isLeft ? -TactosyArmX : TactosyArmX;
+            var zone = isLeft ? LH_ZoneHint.ArmLeft : LH_ZoneHint.ArmRight;
+            string deviceId = isLeft ? "bhaptics_tactosy2_left" : "bhaptics_tactosy2_right";
+            string prefix = isLeft ? "Tactosy2_L" : "Tactosy2_R";
+
+            return new List<ActuatorDefinition>(6)
             {
-                float x = xs[i];
-                float z = 0.60f - Math.Abs(x) * 0.50f;
-                float y = 1.42f - Math.Abs(x) * 0.20f;
-                list.Add(new ActuatorDefinition(i, "bhaptics_tactal", $"Tactal_F{i}",
-                    new Vector3(x, y, z), LH_ZoneHint.Head, isFront: true));
-            }
-            return list;
+                new(0, deviceId, $"{prefix}_Upper_Inner", new Vector3(baseX, TactosyArmRowsY[0], Tactosy2InnerZ), zone, isFront: true, isEms: false),
+                new(1, deviceId, $"{prefix}_Upper_Outer", new Vector3(baseX, TactosyArmRowsY[0], Tactosy2OuterZ), zone, isFront: true, isEms: false),
+                new(2, deviceId, $"{prefix}_Mid_Inner",   new Vector3(baseX, TactosyArmRowsY[1], Tactosy2InnerZ), zone, isFront: true, isEms: false),
+                new(3, deviceId, $"{prefix}_Mid_Outer",   new Vector3(baseX, TactosyArmRowsY[1], Tactosy2OuterZ), zone, isFront: true, isEms: false),
+                new(4, deviceId, $"{prefix}_Lower_Inner", new Vector3(baseX, TactosyArmRowsY[2], Tactosy2InnerZ), zone, isFront: true, isEms: false),
+                new(5, deviceId, $"{prefix}_Lower_Outer", new Vector3(baseX, TactosyArmRowsY[2], Tactosy2OuterZ), zone, isFront: true, isEms: false),
+            };
         }
 
         /// <summary>
-        /// bHaptics Tactosy Arms: po 6 aktuatorów na przedramię L/R.
+        /// Combined bHaptics Tactosy2 Arms overlay: 6 motors on each forearm (R/L, inner/outer Z) for viewport/editor previews.
         /// </summary>
         public static List<ActuatorDefinition> CreateBhapticsTactosyArms()
         {
             var list = new List<ActuatorDefinition>(12);
             int idx = 0;
-            float[] xs = { 1.32f, 1.41f, 1.50f };
-            float[] ys = { 0.55f, 0.42f, 0.30f };
-            foreach (float side in new[] { 1.0f, -1.0f })
+            foreach (bool isLeft in new[] { false, true })
             {
-                LH_ZoneHint zone = side > 0 ? LH_ZoneHint.ArmRight : LH_ZoneHint.ArmLeft;
-                string tag = side > 0 ? "R" : "L";
-                for (int i = 0; i < 3; i++)
+                float armX = isLeft ? -TactosyArmX : TactosyArmX;
+                LH_ZoneHint zone = isLeft ? LH_ZoneHint.ArmLeft : LH_ZoneHint.ArmRight;
+                string tag = isLeft ? "L" : "R";
+                for (int r = 0; r < TactosyArmRowsY.Length; r++)
                 {
-                    list.Add(new ActuatorDefinition(idx++, "bhaptics_tactosy_arms", $"TactosyArm_{tag}_F{i}",
-                        new Vector3(side * xs[i], ys[i], 0.10f), zone, isFront: true));
-                    list.Add(new ActuatorDefinition(idx++, "bhaptics_tactosy_arms", $"TactosyArm_{tag}_B{i}",
-                        new Vector3(side * xs[i], ys[i], -0.10f), zone, isFront: false));
+                    list.Add(new ActuatorDefinition(
+                        idx++,
+                        "bhaptics_tactosy_arms",
+                        $"TactosyArm_{tag}_F{r}",
+                        new Vector3(armX, TactosyArmRowsY[r], Tactosy2InnerZ),
+                        zone,
+                        isFront: true,
+                        isEms: false));
+                    list.Add(new ActuatorDefinition(
+                        idx++,
+                        "bhaptics_tactosy_arms",
+                        $"TactosyArm_{tag}_B{r}",
+                        new Vector3(armX, TactosyArmRowsY[r], Tactosy2OuterZ),
+                        zone,
+                        isFront: true,
+                        isEms: false));
                 }
             }
             return list;
         }
 
         /// <summary>
-        /// bHaptics Tactosy Hands: po 3 aktuatory na dłoń/rękawicę L/R.
+        /// bHaptics Tactosy Hands: 3 actuators per left/right hand glove.
         /// </summary>
         public static List<ActuatorDefinition> CreateBhapticsTactosyHands()
         {
@@ -205,7 +295,7 @@ namespace LibreHaptics.Loom.HVBAP
         }
 
         /// <summary>
-        /// bHaptics Tactosy Feet: po 3 aktuatory na stopę L/R.
+        /// bHaptics Tactosy Feet: 3 actuators per left/right foot strap.
         /// </summary>
         public static List<ActuatorDefinition> CreateBhapticsTactosyFeet()
         {
@@ -226,7 +316,7 @@ namespace LibreHaptics.Loom.HVBAP
         }
 
         /// <summary>
-        /// ForceTube kolba VR: 2 punkty kopnięcia na wysokości dłoni (L/R).
+        /// ForceTube VR rifle stock: 2 kick actuators at left/right hand height.
         /// </summary>
         public static List<ActuatorDefinition> CreateForceTubeStock()
         {
@@ -240,34 +330,62 @@ namespace LibreHaptics.Loom.HVBAP
         }
 
         /// <summary>
-        /// TrueGear Vest: 40 silników na torsie + 2 kanały EMS na bicepsach (lewa i prawa ręka).
+        /// Hybrid TrueGear Vest (TrueGear v2.1): 40 torso ERM motors (20 front Z=+1.0, 20 back Z=-1.0)
+        /// plus 2 independent arm EMS channels (index 40 = Left Arm, index 41 = Right Arm at (+-1.40, 0.35, 0.25)).
         /// </summary>
         public static List<ActuatorDefinition> CreateTrueGearVest()
         {
             var list = new List<ActuatorDefinition>(42);
             int idx = 0;
-            float[] rowsY = { 0.70f, 0.35f, 0.0f, -0.35f, -0.70f };
-            float[] colsX = { -0.55f, -0.18f, 0.18f, 0.55f };
-            foreach (bool front in new[] { true, false })
+
+            for (int r = 0; r < Torso4x5RowsY.Length; r++)
             {
-                for (int r = 0; r < 5; r++)
+                for (int c = 0; c < Torso4x5ColsX.Length; c++)
                 {
-                    for (int c = 0; c < 4; c++)
-                    {
-                        list.Add(new ActuatorDefinition(
-                            idx++,
-                            "truegear_vest",
-                            $"TrueGear_{(front ? "Front" : "Back")}_R{r}C{c}",
-                            new Vector3(colsX[c], rowsY[r], front ? 1.0f : -1.0f),
-                            LH_ZoneHint.Torso,
-                            isFront: front));
-                    }
+                    list.Add(new ActuatorDefinition(
+                        idx++,
+                        "truegear_vest",
+                        $"TG_Front_R{r}_C{c}",
+                        new Vector3(Torso4x5ColsX[c], Torso4x5RowsY[r], 1.0f),
+                        LH_ZoneHint.Torso,
+                        isFront: true,
+                        isEms: false));
                 }
             }
-            list.Add(new ActuatorDefinition(idx++, "truegear_vest", "TrueGear_EMS_Bicep_L",
-                new Vector3(-1.20f, 0.35f, 0.15f), LH_ZoneHint.ArmLeft, isFront: true, isEms: true));
-            list.Add(new ActuatorDefinition(idx++, "truegear_vest", "TrueGear_EMS_Bicep_R",
-                new Vector3(1.20f, 0.35f, 0.15f), LH_ZoneHint.ArmRight, isFront: true, isEms: true));
+
+            for (int r = 0; r < Torso4x5RowsY.Length; r++)
+            {
+                for (int c = 0; c < Torso4x5ColsX.Length; c++)
+                {
+                    list.Add(new ActuatorDefinition(
+                        idx++,
+                        "truegear_vest",
+                        $"TG_Back_R{r}_C{c}",
+                        new Vector3(Torso4x5ColsX[c], Torso4x5RowsY[r], -1.0f),
+                        LH_ZoneHint.Torso,
+                        isFront: false,
+                        isEms: false));
+                }
+            }
+
+            list.Add(new ActuatorDefinition(
+                idx++,
+                "truegear_vest",
+                "TG_EMS_Arm_Left",
+                new Vector3(-TrueGearArmEmsX, TrueGearArmEmsY, TrueGearArmEmsZ),
+                LH_ZoneHint.ArmLeft,
+                isFront: true,
+                isEms: true));
+
+            list.Add(new ActuatorDefinition(
+                idx,
+                "truegear_vest",
+                "TG_EMS_Arm_Right",
+                new Vector3(TrueGearArmEmsX, TrueGearArmEmsY, TrueGearArmEmsZ),
+                LH_ZoneHint.ArmRight,
+                isFront: true,
+                isEms: true));
+
             return list;
         }
     }

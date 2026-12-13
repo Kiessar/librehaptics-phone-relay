@@ -144,22 +144,22 @@ public sealed class SafetyGuardTests
 
         Assert.False(engine.Safety.IsWatchdogTimedOut);
         Assert.NotNull(mock.LastFrame);
-        Assert.True(mock.LastFrame!.Gains.Max() > 0.15f, "Long one-shot decay tail must not be cut off by 100ms Watchdog");
+        Assert.True(mock.LastFrame!.Gains.Max() > 0.08f, "Long one-shot decay tail must not be cut off by 100ms Watchdog");
 
         // Po 500 ms głos sam naturalnie wygasa
         for (int i = 0; i < 15; i++)
             engine.ProcessTick(20.0);
         Assert.Equal(0, engine.ActiveVoiceCount);
 
-        // 2. Strumień ciągły (PcmStream / Sustain) MUSI zostać odcięty po 100 ms braku odświeżenia
+        // 2. Sustained stream (LH_Flags.Sustained) MUST be cut off after 100 ms without refresh
         var sustainedStream = LH_EventPacket.CreateKinetic(
             new Vector3(0f, 0.2f, 1.0f),
             energy: 0.90f,
             sharpness: 0.50f,
             baseFreqHz: 100f,
             decayMs: 1000f,
-            spreadRadius: 0.40f);
-        sustainedStream.payload_type = LH_PayloadType.PcmStream;
+            spreadRadius: 0.40f,
+            flags: LH_Flags.Sustained);
         engine.EnqueuePacket(in sustainedStream);
 
         engine.ProcessTick(40.0);

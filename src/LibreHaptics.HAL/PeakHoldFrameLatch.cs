@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using LibreHaptics.Common.ABI;
 
 namespace LibreHaptics.HAL;
 
@@ -15,6 +16,13 @@ public sealed class PeakHoldFrameLatch
     private readonly object _lock = new();
 
     private EmsFrameParameters? _latchedEms;
+    private bool _hasLatchedHints;
+    private bool _latchedActiveBraking;
+    private float _latchedPeakSharpness = 0.5f;
+    private float _latchedDominantFreqHz;
+    private LH_WaveShape _latchedDominantWaveShape = LH_WaveShape.Sine;
+    private float _latchedDominantFreqGlideHz;
+    private float _latchedDominantPeakGain;
     private bool _hasPendingData;
     private bool _lastDispatchedNonZero;
     private long _lastDispatchTicks;
@@ -50,19 +58,66 @@ public sealed class PeakHoldFrameLatch
     }
 
     /// <summary>
-    /// Rejestruje nową klatkę DSP, zachowując maksimum amplitudy per kanał (Peak-Hold)
-    /// oraz najsilniejsze aktywne parametry EMS do momentu otwarcia kolejnego okna wysyłki.
+    /// Latches a DSP frame retaining per-channel peak amplitude (Peak-Hold) and the strongest active EMS parameters
+    /// until the next transmission window opens.
     /// </summary>
     public void Latch(ReadOnlySpan<float> gains, EmsFrameParameters? ems = null)
+        => Latch(gains, ems, VibroFrameHints.Default);
+
+    /// <summary>
+    /// Latches a DSP frame alongside <see cref="VibroFrameHints"/> (OR for <c>ActiveBraking</c>, max for
+    /// <c>PeakSharpness</c>, and <c>DominantFreqHz</c> from the highest-amplitude active frame in the window).
+    /// </summary>
+    public void Latch(ReadOnlySpan<float> gains, EmsFrameParameters? ems, in VibroFrameHints hints)
     {
         lock (_lock)
         {
             int count = Math.Min(_latchedGains.Length, gains.Length);
+            float frameMaxGain = 0f;
             for (int i = 0; i < count; i++)
             {
                 float v = float.IsFinite(gains[i]) ? Math.Clamp(gains[i], 0f, 1f) : 0f;
+                if (v > frameMaxGain)
+                    frameMaxGain = v;
                 if (v > _latchedGains[i])
                     _latchedGains[i] = v;
+            }
+
+            if (frameMaxGain > 0.004f)
+            {
+                float safeSharpness = float.IsFinite(hints.PeakSharpness)
+                    ? Math.Clamp(hints.PeakSharpness, 0f, 1f)
+                    : 0.5f;
+                float safeFreq = float.IsFinite(hints.DominantFreqHz)
+                    ? Math.Max(0f, hints.DominantFreqHz)
+                    : 0f;
+                float safeGlide = float.IsFinite(hints.DominantFreqGlideHz)
+                    ? hints.DominantFreqGlideHz
+                    : 0f;
+
+                if (!_hasLatchedHints)
+                {
+                    _hasLatchedHints = true;
+                    _latchedActiveBraking = hints.ActiveBraking;
+                    _latchedPeakSharpness = safeSharpness;
+                    _latchedDominantFreqHz = safeFreq;
+                    _latchedDominantWaveShape = hints.DominantWaveShape;
+                    _latchedDominantFreqGlideHz = safeGlide;
+                    _latchedDominantPeakGain = frameMaxGain;
+                }
+                else
+                {
+                    _latchedActiveBraking |= hints.ActiveBraking;
+                    if (safeSharpness > _latchedPeakSharpness)
+                        _latchedPeakSharpness = safeSharpness;
+                    if (frameMaxGain >= _latchedDominantPeakGain)
+                    {
+                        _latchedDominantPeakGain = frameMaxGain;
+                        _latchedDominantFreqHz = safeFreq;
+                        _latchedDominantWaveShape = hints.DominantWaveShape;
+                        _latchedDominantFreqGlideHz = safeGlide;
+                    }
+                }
             }
 
             if (ems is { Enabled: true } incomingEms)
@@ -83,14 +138,25 @@ public sealed class PeakHoldFrameLatch
     }
 
     /// <summary>
-    /// Próbuje pobrać skumulowaną ramkę szczytową, jeśli okno throttlingu jest otwarte.
-    /// Zapewnia wysłanie pojedynczej ramki zerującej po wygaśnięciu aktywności (zero-settle)
-    /// oraz pomija powtarzające się puste ramki w stanie spoczynku.
+    /// Attempts to consume the accumulated peak-hold frame if the throttling window is open.
+    /// Guarantees a single zero-settle frame after activity ceases and suppresses repeated empty frames while idle.
     /// </summary>
     public bool TryConsumeReadyFrame(
         long nowTicks,
         Span<float> destinationGains,
         out EmsFrameParameters? ems,
+        out bool isAllZero)
+        => TryConsumeReadyFrame(nowTicks, destinationGains, out ems, out _, out isAllZero);
+
+    /// <summary>
+    /// Attempts to consume the accumulated peak-hold frame and its aggregated <see cref="VibroFrameHints"/>
+    /// if the throttling window is open.
+    /// </summary>
+    public bool TryConsumeReadyFrame(
+        long nowTicks,
+        Span<float> destinationGains,
+        out EmsFrameParameters? ems,
+        out VibroFrameHints hints,
         out bool isAllZero)
     {
         lock (_lock)
@@ -98,6 +164,7 @@ public sealed class PeakHoldFrameLatch
             if (!_hasPendingData)
             {
                 ems = null;
+                hints = VibroFrameHints.Default;
                 isAllZero = true;
                 return false;
             }
@@ -105,6 +172,7 @@ public sealed class PeakHoldFrameLatch
             if (_hasDispatchedOnce && _minIntervalTicks > 0 && (nowTicks - _lastDispatchTicks) < _minIntervalTicks)
             {
                 ems = null;
+                hints = VibroFrameHints.Default;
                 isAllZero = false;
                 return false;
             }
@@ -123,11 +191,20 @@ public sealed class PeakHoldFrameLatch
             }
 
             ems = _latchedEms;
+            hints = _hasLatchedHints
+                ? new VibroFrameHints(
+                    _latchedActiveBraking,
+                    _latchedPeakSharpness,
+                    _latchedDominantFreqHz,
+                    _latchedDominantWaveShape,
+                    _latchedDominantFreqGlideHz)
+                : VibroFrameHints.Default;
             bool hasActiveEms = ems is { Enabled: true, MaxCurrentMa: > 0.1f };
             isAllZero = maxGain <= 0.004f && !hasActiveEms;
 
             Array.Clear(_latchedGains);
             _latchedEms = null;
+            ResetLatchedHintsLocked();
             _hasPendingData = false;
 
             if (isAllZero && !_lastDispatchedNonZero)
@@ -162,7 +239,7 @@ public sealed class PeakHoldFrameLatch
     }
 
     /// <summary>
-    /// Czyści stan zatrzasku (np. przy EmergencyStop lub Shutdown).
+    /// Clears latched state (e.g., on EmergencyStop or Shutdown).
     /// </summary>
     public void Reset()
     {
@@ -170,10 +247,22 @@ public sealed class PeakHoldFrameLatch
         {
             Array.Clear(_latchedGains);
             _latchedEms = null;
+            ResetLatchedHintsLocked();
             _hasPendingData = false;
             _lastDispatchedNonZero = false;
             _lastDispatchTicks = 0;
             _hasDispatchedOnce = false;
         }
+    }
+
+    private void ResetLatchedHintsLocked()
+    {
+        _hasLatchedHints = false;
+        _latchedActiveBraking = false;
+        _latchedPeakSharpness = 0.5f;
+        _latchedDominantFreqHz = 0f;
+        _latchedDominantWaveShape = LH_WaveShape.Sine;
+        _latchedDominantFreqGlideHz = 0f;
+        _latchedDominantPeakGain = 0f;
     }
 }

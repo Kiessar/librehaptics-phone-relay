@@ -10,7 +10,9 @@ public enum BhapticsDeviceModel
     TactosyArm = 2,
     TactalHead = 3,
     TactosyArmLeft = 4,
-    TactosyArmRight = 5
+    TactosyArmRight = 5,
+    Tactosy2ArmLeft = 6,
+    Tactosy2ArmRight = 7
 }
 
 /// <summary>
@@ -45,10 +47,14 @@ public sealed record BhapticsGattProfile(
 /// </summary>
 public sealed class BhapticsBlePacketEncoder
 {
-    /// <summary>Default perceptual ERM gamma curve (lifts low/mid levels while keeping 1.0 -> 15/15).</summary>
-    public const float DefaultVibroGamma = 0.72f;
+    /// <summary>Default perceptual ERM gamma curve (relaxed for knee soft-clipper).</summary>
+    public const float DefaultVibroGamma = 0.86f;
     /// <summary>Minimum ERM motor spin-up hold duration before sending a zero frame (ms).</summary>
-    public const int MinErmHoldMs = 75;
+    public const int MinErmHoldMs = 45;
+    /// <summary>Shortened ERM hold duration used when <see cref="VibroFrameHints.ActiveBraking"/> is set (ms).</summary>
+    public const int ActiveBrakingMinErmHoldMs = 28;
+    /// <summary>Minimum normalized gain required to light up a 4-bit ERM nibble in gamma mode.</summary>
+    public const float MinGammaActiveGain = 0.06f;
 
     public BhapticsDeviceModel Model { get; }
     public BhapticsGattProfile Profile { get; }
@@ -77,6 +83,8 @@ public sealed class BhapticsBlePacketEncoder
         BhapticsDeviceModel.TactosyArm => 3,
         BhapticsDeviceModel.TactosyArmLeft => 3,
         BhapticsDeviceModel.TactosyArmRight => 3,
+        BhapticsDeviceModel.Tactosy2ArmLeft => 6,
+        BhapticsDeviceModel.Tactosy2ArmRight => 6,
         _ => 40
     };
 
@@ -153,6 +161,8 @@ public sealed class BhapticsBlePacketEncoder
             BhapticsDeviceModel.TactosyArm or
             BhapticsDeviceModel.TactosyArmLeft or
             BhapticsDeviceModel.TactosyArmRight => 3,
+            BhapticsDeviceModel.Tactosy2ArmLeft or
+            BhapticsDeviceModel.Tactosy2ArmRight => 6,
             _ => Math.Clamp(actuatorGains.Length, 1, 40)
         };
 
@@ -228,7 +238,8 @@ public sealed class BhapticsBlePacketEncoder
 
     /// <summary>
     /// Quantizes normalized gain [0..1] to a 4-bit nibble [0..15] with percentage scaling and optional gamma.
-    /// When gamma != 1.0, guarantees nibble >= 1 for gain >= 0.02 and intensityPct > 0.
+    /// When gamma != 1.0, suppresses sub-ERM noise below <see cref="MinGammaActiveGain"/> (0.06) and guarantees
+    /// nibble &gt;= 1 for active signals above threshold when intensityPct &gt; 0.
     /// </summary>
     public static byte QuantizeNibble0To15(float normalizedGain, byte intensityPct, float gamma)
     {
@@ -241,9 +252,12 @@ public sealed class BhapticsBlePacketEncoder
         if (!float.IsFinite(gamma) || gamma <= 0f || MathF.Abs(gamma - 1.0f) < 1e-4f)
             return (byte)Math.Clamp((int)MathF.Round(clampedGain * scale * 15f), 0, 15);
 
+        if (clampedGain < MinGammaActiveGain)
+            return 0;
+
         float shaped = MathF.Pow(clampedGain, gamma) * scale;
         int nibble = Math.Clamp((int)MathF.Round(shaped * 15f), 0, 15);
-        if (nibble == 0 && clampedGain >= 0.02f)
+        if (nibble == 0)
             nibble = 1;
 
         return (byte)nibble;

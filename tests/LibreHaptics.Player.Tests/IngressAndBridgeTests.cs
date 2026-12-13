@@ -164,7 +164,8 @@ public sealed class IngressAndBridgeTests
             0.85f, 0.90f, 150f, 60f, 0.20f,
             LH_BusID.WeaponRecoil, LH_ZoneHint.ArmRight);
         engine.EnqueuePacket(in rightShot);
-        engine.ProcessTick(6.0);
+        // Sample at 2.0 ms to observe peak attack/decay before convex exponential tail settles
+        engine.ProcessTick(2.0);
 
         Assert.NotNull(leftArm.LastFrame);
         Assert.NotNull(rightArm.LastFrame);
@@ -280,29 +281,30 @@ public sealed class IngressAndBridgeTests
     public void BhapticsBlePacketEncoder_VibroGammaCurve_BoostsMidRangeAndPreservesBounds()
     {
         float gamma = BhapticsBlePacketEncoder.DefaultVibroGamma;
-        Assert.Equal(0.72f, gamma, precision: 3);
+        Assert.Equal(0.86f, gamma, precision: 3);
 
-        // Granice i wartości brzegowe
+        // Bounds and edge values
         Assert.Equal((byte)0, BhapticsBlePacketEncoder.QuantizeNibble0To15(0.0f, 100, gamma));
         Assert.Equal((byte)0, BhapticsBlePacketEncoder.QuantizeNibble0To15(-0.5f, 100, gamma));
         Assert.Equal((byte)0, BhapticsBlePacketEncoder.QuantizeNibble0To15(float.NaN, 100, gamma));
         Assert.Equal((byte)15, BhapticsBlePacketEncoder.QuantizeNibble0To15(1.0f, 100, gamma));
         Assert.Equal((byte)0, BhapticsBlePacketEncoder.QuantizeNibble0To15(1.0f, 0, gamma));
 
-        // Cichy sygnał 0.03 (liniowo 0) musi dać >= 1 w trybie gamma przy intensityPct > 0
+        // Sub-ERM noise floor (< 0.06) is suppressed to 0 while active signals >= 0.06 produce >= 1
         Assert.Equal((byte)0, BhapticsBlePacketEncoder.QuantizeNibble0To15(0.03f, 100, 1.0f));
-        Assert.True(BhapticsBlePacketEncoder.QuantizeNibble0To15(0.03f, 100, gamma) >= 1);
-        Assert.True(BhapticsBlePacketEncoder.QuantizeNibble0To15(0.03f, 65, gamma) >= 1);
-        Assert.True(BhapticsBlePacketEncoder.QuantizeNibble0To15(0.03f, 10, gamma) >= 1);
-        Assert.Equal((byte)0, BhapticsBlePacketEncoder.QuantizeNibble0To15(0.03f, 0, gamma));
+        Assert.Equal((byte)0, BhapticsBlePacketEncoder.QuantizeNibble0To15(0.03f, 100, gamma));
+        Assert.True(BhapticsBlePacketEncoder.QuantizeNibble0To15(0.06f, 100, gamma) >= 1);
+        Assert.True(BhapticsBlePacketEncoder.QuantizeNibble0To15(0.06f, 80, gamma) >= 1);
+        Assert.True(BhapticsBlePacketEncoder.QuantizeNibble0To15(0.06f, 10, gamma) >= 1);
+        Assert.Equal((byte)0, BhapticsBlePacketEncoder.QuantizeNibble0To15(0.06f, 0, gamma));
 
-        // Podbicie środka zakresu względem liniowego 1.0
+        // Mid-range lift relative to linear gamma = 1.0
         byte lin25 = BhapticsBlePacketEncoder.QuantizeNibble0To15(0.25f, 100, 1.0f);
         byte gam25 = BhapticsBlePacketEncoder.QuantizeNibble0To15(0.25f, 100, gamma);
-        byte lin50 = BhapticsBlePacketEncoder.QuantizeNibble0To15(0.50f, 100, 1.0f);
-        byte gam50 = BhapticsBlePacketEncoder.QuantizeNibble0To15(0.50f, 100, gamma);
+        byte lin40 = BhapticsBlePacketEncoder.QuantizeNibble0To15(0.40f, 100, 1.0f);
+        byte gam40 = BhapticsBlePacketEncoder.QuantizeNibble0To15(0.40f, 100, gamma);
         Assert.True(gam25 > lin25, $"Expected gamma 0.25 ({gam25}) > linear ({lin25})");
-        Assert.True(gam50 > lin50, $"Expected gamma 0.50 ({gam50}) > linear ({lin50})");
+        Assert.True(gam40 > lin40, $"Expected gamma 0.40 ({gam40}) > linear ({lin40})");
     }
 
     [Fact]

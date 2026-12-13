@@ -34,6 +34,8 @@ public sealed class OwoUdpBridge : IHardwareBridge
     private IPEndPoint? _remoteEndPoint;
     private CancellationTokenSource? _senderCts;
     private Task? _senderTask;
+    private int _lastSentFreqHz = -1;
+    private int _lastSentPulseWidthUs = -1;
     private bool _disposed;
 
     public string TargetHost { get; private set; }
@@ -169,6 +171,8 @@ public sealed class OwoUdpBridge : IHardwareBridge
             _remoteEndPoint = new IPEndPoint(ip, TargetPort);
             _udpClient = new UdpClient(ip.AddressFamily);
             Array.Fill(_lastSentIntensities, -1);
+            _lastSentFreqHz = -1;
+            _lastSentPulseWidthUs = -1;
             _latch.Reset();
             IsConnected = true;
             StartSenderLoopLocked();
@@ -246,11 +250,20 @@ public sealed class OwoUdpBridge : IHardwareBridge
 
                 float currentScale = ComputeEffectiveCurrentScale(ems);
 
-                bool changed = false;
+                // Normalize spatial gains by frame peak so currentScale is applied linearly without quadratic E^2 loss
+                float maxGain = 0f;
                 for (int i = 0; i < 10; i++)
                 {
                     float g = float.IsFinite(_senderGainsScratch[i]) ? Math.Clamp(_senderGainsScratch[i], 0f, 1f) : 0f;
-                    int val = Math.Clamp((int)MathF.Round(g * currentScale * 100f), 0, 100);
+                    _senderGainsScratch[i] = g;
+                    if (g > maxGain) maxGain = g;
+                }
+
+                bool changed = freqHz != _lastSentFreqHz || pulseWidthUs != _lastSentPulseWidthUs;
+                for (int i = 0; i < 10; i++)
+                {
+                    float spatialRatio = maxGain > 0.01f ? _senderGainsScratch[i] / maxGain : 0f;
+                    int val = Math.Clamp((int)MathF.Round(spatialRatio * currentScale * 100f), 0, 100);
                     quantized[i] = val;
                     if (val != _lastSentIntensities[i]) changed = true;
                 }
@@ -266,10 +279,12 @@ public sealed class OwoUdpBridge : IHardwareBridge
                         _udpClient.Send(_utf8FrameBuffer, byteCount, _remoteEndPoint);
                         for (int i = 0; i < 10; i++)
                             _lastSentIntensities[i] = quantized[i];
+                        _lastSentFreqHz = freqHz;
+                        _lastSentPulseWidthUs = pulseWidthUs;
                     }
                     catch
                     {
-                        // Błąd gniazda UDP nie może przerwać pętli nadawczej
+                        // UDP socket error must not break the sender loop
                     }
                 }
                 continue;
@@ -354,6 +369,8 @@ public sealed class OwoUdpBridge : IHardwareBridge
         lock (_sync)
         {
             Array.Clear(_lastSentIntensities);
+            _lastSentFreqHz = -1;
+            _lastSentPulseWidthUs = -1;
             if (_udpClient == null || _remoteEndPoint == null) return;
             try
             {

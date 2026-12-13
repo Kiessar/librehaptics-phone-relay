@@ -6,7 +6,11 @@ namespace LibreHaptics.HAL;
 public sealed record BhapticsBridgeOptions
 {
     public double MinIntervalMs { get; init; } = 12.0;
-    public double MinErmHoldMs { get; init; } = BhapticsBlePacketEncoder.MinErmHoldMs;
+    public double MinErmHoldMs { get; init; } = BleWriterSchedule.DefaultBhapticsMinErmHoldMs;
+    public double ActiveBrakingMinErmHoldMs { get; init; } = BleWriterSchedule.DefaultBhapticsActiveBrakingMinErmHoldMs;
+    public double KickstartColdIdleMs { get; init; } = ErmKickstartHelper.DefaultColdIdleMs;
+    public double KickstartDurationMs { get; init; } = 25.0;
+    public float KickstartMaxBoost { get; init; } = ErmKickstartHelper.DefaultMaxBoostFraction;
     public double KeepaliveIntervalMs { get; init; } = BleWriterSchedule.DefaultBhapticsKeepaliveIntervalMs;
     public double WriteTimeoutMs { get; init; } = BleWriterSchedule.DefaultBhapticsWriteTimeoutMs;
     public double NotifyBatteryPollIntervalMs { get; init; } = 60_000.0;
@@ -19,8 +23,9 @@ public sealed record BhapticsBridgeOptions
 /// <summary>
 /// Cross-platform BLE GATT bridge for bHaptics TactSuit X40 / X16 / Air, Tactal, and Tactosy L/R
 /// built over <see cref="IBleGattTransport"/> and <see cref="IBleScanner"/>.
-/// Preserves v0.5.1 tuning (~83 Hz Peak-Hold latch, gamma 0.72, 75 ms ERM hold, 800 ms keepalive,
-/// battery notify-first polling, EmergencyStop retry, and exponential reconnect backoff).
+/// Implements ~83 Hz Peak-Hold latch, relaxed gamma (0.86), ERM cold-start kickstart, ActiveBraking
+/// hold shortening, non-zero frame deduplication, 800 ms keepalive, battery notify-first polling,
+/// EmergencyStop retry, and exponential reconnect backoff.
 /// </summary>
 public sealed class BhapticsBleBridge : IHardwareBridge
 {
@@ -41,6 +46,8 @@ public sealed class BhapticsBleBridge : IHardwareBridge
     private readonly ManualResetEventSlim _emergencyFlushedEvent = new(true);
 
     private readonly float[] _writerGainsScratch;
+    private readonly long[] _motorStoppedSinceTicks;
+    private readonly long[] _motorKickstartUntilTicks;
     private readonly byte[] _pendingPacketBuffer;
     private readonly byte[] _txSendBuffer;
     private readonly byte[] _lastSentPacketBuffer;
@@ -62,6 +69,7 @@ public sealed class BhapticsBleBridge : IHardwareBridge
     private bool _pendingZeroFrame;
     private bool _pendingZeroAfterHold;
     private bool _hasActiveLastSentMotors;
+    private bool _burstActiveBraking;
     private long _vibroBurstStartTicks;
     private long _lastSendTicks;
 
@@ -112,7 +120,7 @@ public sealed class BhapticsBleBridge : IHardwareBridge
         IBleScanner scanner,
         BhapticsDeviceModel model = BhapticsDeviceModel.TactSuitX40,
         string? targetDeviceAddress = null,
-        byte initialIntensityPct = 65,
+        byte initialIntensityPct = 80,
         BhapticsGattProfile? profile = null,
         bool ownsScanner = false,
         bool ownsTransport = true,
@@ -134,6 +142,8 @@ public sealed class BhapticsBleBridge : IHardwareBridge
         _latch = new PeakHoldFrameLatch(_topology.Count, _options.MinIntervalMs);
 
         _writerGainsScratch = new float[_topology.Count];
+        _motorStoppedSinceTicks = new long[_topology.Count];
+        _motorKickstartUntilTicks = new long[_topology.Count];
         int pktLen = _encoder.PacketByteLength;
         _pendingPacketBuffer = new byte[pktLen];
         _txSendBuffer = new byte[pktLen];
@@ -152,6 +162,7 @@ public sealed class BhapticsBleBridge : IHardwareBridge
     }
 
     public ActuatorLatencyProfile GetLatencyProfile() => ActuatorLatencyProfile.Erm;
+    public float MaxTextureModulationHz => 14f;
     public IReadOnlyList<ActuatorDefinition> GetActuatorTopology() => _topology;
 
     public bool Initialize()
@@ -276,11 +287,14 @@ public sealed class BhapticsBleBridge : IHardwareBridge
     }
 
     public void SubmitFrame(ReadOnlySpan<float> actuatorGains, EmsFrameParameters? ems = null)
+        => SubmitFrame(actuatorGains, ems, VibroFrameHints.Default);
+
+    public void SubmitFrame(ReadOnlySpan<float> actuatorGains, EmsFrameParameters? ems, in VibroFrameHints hints)
     {
         if (_disposed || !IsConnected)
             return;
 
-        _latch.Latch(actuatorGains, ems);
+        _latch.Latch(actuatorGains, ems, in hints);
         SignalWriter();
     }
 
@@ -485,9 +499,9 @@ public sealed class BhapticsBleBridge : IHardwareBridge
 
                 long nowTicks = Stopwatch.GetTimestamp();
 
-                // 2. Consume Peak-Hold latch (~12 ms) and encode zero-alloc packet
+                // 2. Consume Peak-Hold latch (~12 ms), apply ERM cold-start kickstart, and encode zero-alloc packet
                 if (readyToTx && !_pendingEmergencyZero &&
-                    _latch.TryConsumeReadyFrame(nowTicks, _writerGainsScratch, out _, out bool latchAllZero))
+                    _latch.TryConsumeReadyFrame(nowTicks, _writerGainsScratch, out _, out VibroFrameHints hints, out bool latchAllZero))
                 {
                     byte intensityPct = IntensityPct;
                     float gamma = VibroGamma;
@@ -500,6 +514,7 @@ public sealed class BhapticsBleBridge : IHardwareBridge
                         }
                         else
                         {
+                            ApplyColdStartKickstartLocked(nowTicks, hints.PeakSharpness);
                             int len = _encoder.EncodeFrameTo(_writerGainsScratch, _txSendBuffer, intensityPct, gamma);
                             if (IsAllZero(_txSendBuffer.AsSpan(0, len)))
                             {
@@ -507,17 +522,38 @@ public sealed class BhapticsBleBridge : IHardwareBridge
                             }
                             else
                             {
-                                Buffer.BlockCopy(_txSendBuffer, 0, _pendingPacketBuffer, 0, len);
-                                _hasPendingPacket = true;
-                                _pendingPacketIsZero = false;
-                                _pendingZeroFrame = false;
-                                _pendingZeroAfterHold = false;
+                                double sinceSendMs = _lastSendTicks == 0
+                                    ? _options.KeepaliveIntervalMs
+                                    : (nowTicks - _lastSendTicks) * 1000.0 / Stopwatch.Frequency;
+                                bool isDuplicateOfActive = _hasActiveLastSentMotors &&
+                                    !(_hasPendingPacket && !_pendingPacketIsZero) &&
+                                    !_pendingZeroFrame &&
+                                    sinceSendMs < _options.KeepaliveIntervalMs &&
+                                    _txSendBuffer.AsSpan(0, len).SequenceEqual(_lastSentPacketBuffer.AsSpan(0, len));
+
+                                if (isDuplicateOfActive)
+                                {
+                                    _pendingZeroAfterHold = false;
+                                }
+                                else
+                                {
+                                    if (!_hasActiveLastSentMotors && !(_hasPendingPacket && !_pendingPacketIsZero))
+                                        _burstActiveBraking = hints.ActiveBraking;
+                                    else
+                                        _burstActiveBraking |= hints.ActiveBraking;
+
+                                    Buffer.BlockCopy(_txSendBuffer, 0, _pendingPacketBuffer, 0, len);
+                                    _hasPendingPacket = true;
+                                    _pendingPacketIsZero = false;
+                                    _pendingZeroFrame = false;
+                                    _pendingZeroAfterHold = false;
+                                }
                             }
                         }
                     }
                 }
 
-                // 3. Handle 75 ms ERM spin-up hold and 800 ms active keepalive
+                // 3. Handle ERM spin-up hold and 800 ms active keepalive
                 double remainingErmHoldMs = 0.0;
                 double nextKeepaliveRemMs = double.PositiveInfinity;
                 bool hasQueuedPacket = false;
@@ -526,13 +562,14 @@ public sealed class BhapticsBleBridge : IHardwareBridge
                 {
                     lock (_txLock)
                     {
+                        double effectiveMinErmHoldMs = GetEffectiveMinErmHoldMsLocked();
                         if (_pendingZeroAfterHold && _hasActiveLastSentMotors &&
                             !(_hasPendingPacket && !_pendingPacketIsZero))
                         {
                             double burstElapsedMs = _vibroBurstStartTicks == 0
-                                ? _options.MinErmHoldMs
+                                ? effectiveMinErmHoldMs
                                 : (nowTicks - _vibroBurstStartTicks) * 1000.0 / Stopwatch.Frequency;
-                            if (burstElapsedMs >= _options.MinErmHoldMs)
+                            if (burstElapsedMs >= effectiveMinErmHoldMs)
                             {
                                 _encoder.EncodeZeroFrameTo(_pendingPacketBuffer);
                                 _hasPendingPacket = true;
@@ -542,7 +579,7 @@ public sealed class BhapticsBleBridge : IHardwareBridge
                             }
                             else
                             {
-                                remainingErmHoldMs = _options.MinErmHoldMs - burstElapsedMs;
+                                remainingErmHoldMs = effectiveMinErmHoldMs - burstElapsedMs;
                             }
                         }
 
@@ -614,6 +651,8 @@ public sealed class BhapticsBleBridge : IHardwareBridge
                                     Array.Clear(_lastSentPacketBuffer);
                                     _hasActiveLastSentMotors = false;
                                     _vibroBurstStartTicks = 0;
+                                    _burstActiveBraking = false;
+                                    MarkAllMotorsStoppedLocked(sentAt);
                                 }
                                 else
                                 {
@@ -672,8 +711,9 @@ public sealed class BhapticsBleBridge : IHardwareBridge
                     hasMoreQueued = _hasPendingPacket || _pendingZeroFrame || _pendingEmergencyZero;
                     if (_pendingZeroAfterHold && _hasActiveLastSentMotors && _vibroBurstStartTicks != 0)
                     {
+                        double effectiveMinErmHoldMs = GetEffectiveMinErmHoldMsLocked();
                         double elapsedHold = (sleepNowTicks - _vibroBurstStartTicks) * 1000.0 / Stopwatch.Frequency;
-                        afterHoldMs = Math.Max(0.0, _options.MinErmHoldMs - elapsedHold);
+                        afterHoldMs = Math.Max(0.0, effectiveMinErmHoldMs - elapsedHold);
                     }
                     if (_hasActiveLastSentMotors && !_hasPendingPacket && !_pendingZeroFrame && !_pendingZeroAfterHold)
                     {
@@ -775,10 +815,11 @@ public sealed class BhapticsBleBridge : IHardwareBridge
 
         if (_hasActiveLastSentMotors)
         {
+            double effectiveMinErmHoldMs = GetEffectiveMinErmHoldMsLocked();
             double burstElapsedMs = _vibroBurstStartTicks == 0
-                ? _options.MinErmHoldMs
+                ? effectiveMinErmHoldMs
                 : (nowTicks - _vibroBurstStartTicks) * 1000.0 / Stopwatch.Frequency;
-            if (burstElapsedMs < _options.MinErmHoldMs)
+            if (burstElapsedMs < effectiveMinErmHoldMs)
             {
                 _pendingZeroAfterHold = true;
                 return;
@@ -792,6 +833,67 @@ public sealed class BhapticsBleBridge : IHardwareBridge
         }
     }
 
+    private double GetEffectiveMinErmHoldMsLocked()
+        => _burstActiveBraking
+            ? Math.Min(_options.MinErmHoldMs, _options.ActiveBrakingMinErmHoldMs)
+            : _options.MinErmHoldMs;
+
+    private bool IsMotorColdLocked(int motorIndex, long nowTicks)
+    {
+        long stoppedTicks = _motorStoppedSinceTicks[motorIndex];
+        if (stoppedTicks == 0)
+            return true;
+        if (stoppedTicks < 0)
+            return false;
+
+        double idleMs = (nowTicks - stoppedTicks) * 1000.0 / Stopwatch.Frequency;
+        return idleMs >= _options.KickstartColdIdleMs;
+    }
+
+    private void ApplyColdStartKickstartLocked(long nowTicks, float peakSharpness)
+    {
+        long kickstartDurationTicks = (long)Math.Round(Math.Max(0.0, _options.KickstartDurationMs) * Stopwatch.Frequency / 1000.0);
+        for (int i = 0; i < _writerGainsScratch.Length; i++)
+        {
+            float g = _writerGainsScratch[i];
+            if (g > 0.02f)
+            {
+                bool isCold = IsMotorColdLocked(i, nowTicks);
+                bool inKickWindow = !isCold && _motorKickstartUntilTicks[i] > nowTicks;
+                if (isCold)
+                {
+                    _motorStoppedSinceTicks[i] = -1;
+                    if (g >= ErmKickstartHelper.DefaultMinGainForKickstart)
+                        _motorKickstartUntilTicks[i] = nowTicks + kickstartDurationTicks;
+                }
+                if ((isCold || inKickWindow) && g >= ErmKickstartHelper.DefaultMinGainForKickstart)
+                {
+                    _writerGainsScratch[i] = ErmKickstartHelper.ApplyColdStartBoost(
+                        g,
+                        isColdStart: true,
+                        peakSharpness,
+                        _options.KickstartMaxBoost);
+                }
+            }
+            else
+            {
+                if (_motorStoppedSinceTicks[i] == -1)
+                    _motorStoppedSinceTicks[i] = nowTicks;
+                _motorKickstartUntilTicks[i] = 0;
+            }
+        }
+    }
+
+    private void MarkAllMotorsStoppedLocked(long nowTicks)
+    {
+        for (int i = 0; i < _motorStoppedSinceTicks.Length; i++)
+        {
+            if (_motorStoppedSinceTicks[i] == -1)
+                _motorStoppedSinceTicks[i] = nowTicks;
+            _motorKickstartUntilTicks[i] = 0;
+        }
+    }
+
     private void ClearTxStateLocked()
     {
         lock (_txLock)
@@ -799,11 +901,14 @@ public sealed class BhapticsBleBridge : IHardwareBridge
             Array.Clear(_pendingPacketBuffer);
             Array.Clear(_txSendBuffer);
             Array.Clear(_lastSentPacketBuffer);
+            Array.Clear(_motorStoppedSinceTicks);
+            Array.Clear(_motorKickstartUntilTicks);
             _hasPendingPacket = false;
             _pendingPacketIsZero = false;
             _pendingZeroFrame = false;
             _pendingZeroAfterHold = false;
             _hasActiveLastSentMotors = false;
+            _burstActiveBraking = false;
             _vibroBurstStartTicks = 0;
         }
     }
@@ -974,6 +1079,8 @@ public sealed class BhapticsBleBridge : IHardwareBridge
         BhapticsDeviceModel.TactosyArmLeft => DeviceTopologies.CreateBhapticsTactosyArm(isLeft: true),
         BhapticsDeviceModel.TactosyArmRight => DeviceTopologies.CreateBhapticsTactosyArm(isLeft: false),
         BhapticsDeviceModel.TactosyArm => DeviceTopologies.CreateBhapticsTactosyArm(isLeft: true),
+        BhapticsDeviceModel.Tactosy2ArmLeft => DeviceTopologies.CreateBhapticsTactosy2Arm(isLeft: true),
+        BhapticsDeviceModel.Tactosy2ArmRight => DeviceTopologies.CreateBhapticsTactosy2Arm(isLeft: false),
         _ => DeviceTopologies.CreateBhapticsX40()
     };
 
