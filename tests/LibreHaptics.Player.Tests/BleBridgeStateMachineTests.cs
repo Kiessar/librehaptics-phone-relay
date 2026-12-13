@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using LibreHaptics.HAL;
 
 namespace LibreHaptics.Player.Tests;
@@ -122,11 +123,13 @@ public sealed class BleBridgeStateMachineTests
 
         // Immediately submit zero frame: ERM hold (80 ms) must defer zero until >= 80 ms passes
         bridge.SubmitFrame(new float[16]);
-        await Task.Delay(30);
-        Assert.DoesNotContain(transport.Writes.Skip(1), w => w.Payload.All(b => b == 0));
-
-        // After ERM hold expires, zero frame should arrive
-        Assert.True(SpinWait.SpinUntil(() => transport.Writes.Skip(1).Any(w => w.Payload.All(b => b == 0)), 800));
+        Assert.True(SpinWait.SpinUntil(() => transport.Writes.Skip(1).Any(w => w.Payload.All(b => b == 0)), 1200));
+        var firstEntry = transport.Writes.First();
+        var zeroEntry = transport.Writes.Skip(1).First(w => w.Payload.All(b => b == 0));
+        double actualHoldMs = (zeroEntry.TimestampTicks - firstEntry.TimestampTicks) * 1000.0 / Stopwatch.Frequency;
+        Assert.True(
+            actualHoldMs >= 70.0,
+            $"Expected ERM hold (80 ms) to defer zero frame, but zero arrived after {actualHoldMs:F1} ms");
 
         // Test keepalive on sustained non-zero burst, then IntensityPct = 0 immediate zero
         bridge.SubmitFrame(pulse);
@@ -141,8 +144,9 @@ public sealed class BleBridgeStateMachineTests
 
         // Verify Dispose calls EmergencyStop and transmits zero frame before disconnecting
         bridge.IntensityPct = 100;
+        int countBeforeFinalPulse = transport.Writes.Count;
         bridge.SubmitFrame(pulse);
-        await Task.Delay(30);
+        Assert.True(SpinWait.SpinUntil(() => transport.Writes.Count > countBeforeFinalPulse, 800));
         int countBeforeDispose = transport.Writes.Count;
         bridge.Dispose();
         Assert.Contains(transport.Writes.Skip(countBeforeDispose), w => w.Payload.All(b => b == 0));
@@ -303,7 +307,7 @@ public sealed class BleBridgeStateMachineTests
         private readonly HashSet<(Guid Service, Guid Char)> _chars = new();
         private volatile bool _connected;
 
-        public ConcurrentQueue<(Guid CharUuid, byte[] Payload)> Writes { get; } = new();
+        public ConcurrentQueue<(Guid CharUuid, byte[] Payload, long TimestampTicks)> Writes { get; } = new();
         public Dictionary<Guid, byte[]> ReadResponses { get; } = new();
         public bool EnableNotificationsResult { get; set; } = true;
         public int FailNextWrites { get; set; }
@@ -365,7 +369,7 @@ public sealed class BleBridgeStateMachineTests
                 return Task.FromResult(false);
             }
 
-            Writes.Enqueue((characteristicUuid, payload.ToArray()));
+            Writes.Enqueue((characteristicUuid, payload.ToArray(), Stopwatch.GetTimestamp()));
             return Task.FromResult(true);
         }
 
