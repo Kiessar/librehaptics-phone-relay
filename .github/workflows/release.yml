@@ -371,9 +371,17 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
+  changelog:
+    needs: test-and-validate
+    if: ${{ needs.test-and-validate.outputs.should_publish == 'true' || github.event_name == 'workflow_dispatch' }}
+    uses: LibreHaptics/.github/.github/workflows/ai-changelog.yml@main
+    with:
+      tag: ${{ needs.test-and-validate.outputs.tag }}
+    secrets: inherit
+
   publish-release:
-    needs: [ test-and-validate, test-windows, build-apk, build-linux, build-windows ]
-    if: ${{ needs.test-and-validate.outputs.should_publish == 'true' }}
+    needs: [ test-and-validate, test-windows, build-apk, build-linux, build-windows, changelog ]
+    if: ${{ always() && needs.test-and-validate.result == 'success' && needs.test-windows.result == 'success' && needs.build-apk.result == 'success' && needs.build-linux.result == 'success' && needs.build-windows.result == 'success' && needs.test-and-validate.outputs.should_publish == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - name: Download all platform release artifacts
@@ -382,6 +390,13 @@ jobs:
           pattern: release-*
           path: ${{ runner.temp }}/all_release_assets
           merge-multiple: true
+
+      - name: Download AI release notes
+        if: ${{ needs.changelog.result == 'success' && needs.changelog.outputs.generated == 'true' }}
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.changelog.outputs.artifact_name }}
+          path: ${{ runner.temp }}/release_notes
 
       - name: Verify checksums and assemble unified SHA256SUMS.txt
         env:
@@ -419,5 +434,6 @@ jobs:
           tag_name: ${{ needs.test-and-validate.outputs.tag }}
           name: "LibreHaptics Player ${{ needs.test-and-validate.outputs.tag }}${{ needs.test-and-validate.outputs.is_prerelease == 'true' && ' (Beta)' || '' }}"
           prerelease: ${{ needs.test-and-validate.outputs.is_prerelease == 'true' }}
-          generate_release_notes: true
+          body_path: ${{ needs.changelog.result == 'success' && needs.changelog.outputs.generated == 'true' && format('{0}/release_notes/RELEASE_NOTES.md', runner.temp) || '' }}
+          generate_release_notes: ${{ !(needs.changelog.result == 'success' && needs.changelog.outputs.generated == 'true') }}
           files: ${{ runner.temp }}/all_release_assets/*
