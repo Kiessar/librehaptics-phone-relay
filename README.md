@@ -34,16 +34,16 @@ Open-source haptic app and mod manager for **Meta Quest Standalone VR**, **Linux
 4. Launch **LibreHaptics Player Lite** from *Unknown Sources* on Quest and grant Bluetooth / Notification permissions when prompted.
 
 ### Linux (Desktop)
-1. Download `LibreHaptics-0.5.6-linux-x64.AppImage` or `LibreHaptics-0.5.6-linux-x64.tar.gz` (also available for `linux-arm64`) from **[GitHub Releases](../../releases)**.
+1. Download `LibreHaptics-0.5.6-x86_64.AppImage` or `LibreHaptics-0.5.6-linux-x64.tar.gz` from **[GitHub Releases](../../releases)**.
 2. Make the AppImage executable and run it:
    ```bash
-   chmod +x LibreHaptics-0.5.6-linux-x64.AppImage
-   ./LibreHaptics-0.5.6-linux-x64.AppImage
+   chmod +x LibreHaptics-0.5.6-x86_64.AppImage
+   ./LibreHaptics-0.5.6-x86_64.AppImage
    ```
    If using the `.tar.gz` archive, extract it and optionally run `./install-desktop-entry.sh` to add a launcher icon.
 
 ### Windows (Desktop)
-1. Download `LibreHaptics-0.5.6-win-x64.zip` (or `win-arm64`) from **[GitHub Releases](../../releases)**.
+1. Download `LibreHaptics-0.5.6-win-x64.zip` from **[GitHub Releases](../../releases)**.
 2. Extract the archive and run `LibreHaptics.exe`.
 
 ## Building from Source
