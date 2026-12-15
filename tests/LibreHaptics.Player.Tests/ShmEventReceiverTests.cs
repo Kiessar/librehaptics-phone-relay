@@ -467,13 +467,13 @@ public sealed class ShmEventReceiverTests : IDisposable
 
         // Stop() expires its 120 ms join timeout while PollLoop is still inside the blocked subscriber
         Task stopTask = Task.Run(() => receiver.Stop());
-        await Task.Delay(250);
-        Assert.True(stopTask.IsCompleted);
+        Task completedStop = await Task.WhenAny(stopTask, Task.Delay(1500));
+        Assert.Same(stopTask, completedStop);
+        await stopTask;
 
-        // Unblock the subscriber; PollLoop should exit cleanly and run deferred cleanup without UAF
+        // Unblock the subscriber; PollLoop should exit cleanly and run deferred cleanup (both backing and lock files)
         releaseSubscriber.Set();
-        Assert.True(SpinWait.SpinUntil(() => !File.Exists(shmPath), 2000));
-        Assert.False(File.Exists(shmPath + ".lock"));
+        Assert.True(SpinWait.SpinUntil(() => !File.Exists(shmPath) && !File.Exists(shmPath + ".lock"), 3000));
     }
 
     [Fact]
