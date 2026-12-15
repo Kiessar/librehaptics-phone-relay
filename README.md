@@ -4,7 +4,7 @@
 
 Open-source haptic app and mod manager for **Meta Quest Standalone VR**, **Linux**, and **Windows** that works across different haptic vests and accessories.
 
-[![Latest Release](https://img.shields.io/github/v/release/LibreHaptics/LibreHaptics?style=for-the-badge&label=Release)](https://github.com/LibreHaptics/LibreHaptics/releases/latest) [![BuyMeACoffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-ffdd00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/weavr) [![Discord](https://img.shields.io/badge/Discord-%237289DA.svg?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/rcnSCGr6tx) [![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-orange?style=for-the-badge)](LICENSE-MIT)
+[![Latest Release](https://img.shields.io/github/v/release/LibreHaptics/LibreHaptics?style=for-the-badge&label=Release)](https://github.com/LibreHaptics/LibreHaptics/releases/latest) [![BuyMeACoffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-ffdd00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/weavr) [![Discord](https://img.shields.io/badge/Discord-%237289DA.svg?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/kvVzu2A9MP) [![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-orange?style=for-the-badge)](LICENSE-MIT)
 
 ---
 
