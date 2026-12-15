@@ -1,10 +1,10 @@
-# LibreHaptics Player Lite
+# LibreHaptics Player
 
-> **Beta Release (`v0.5.6`):** Pre-1.0 release for Meta Quest, Linux, and Windows. Expect iterative fixes and polish before `v1.0.0`.
+> **Beta Release:** Pre-1.0 release for Meta Quest, Linux, and Windows. Expect iterative fixes and polish before `v1.0.0`.
 
 Open-source haptic app and mod manager for **Meta Quest Standalone VR**, **Linux**, and **Windows** that works across different haptic vests and accessories.
 
-[![BuyMeACoffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-ffdd00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/weavr) [![Discord](https://img.shields.io/badge/Discord-%237289DA.svg?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/rcnSCGr6tx) [![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-orange?style=for-the-badge)](LICENSE-MIT)
+[![Latest Release](https://img.shields.io/github/v/release/LibreHaptics/LibreHaptics?style=for-the-badge&label=Release)](https://github.com/LibreHaptics/LibreHaptics/releases/latest) [![BuyMeACoffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-ffdd00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/weavr) [![Discord](https://img.shields.io/badge/Discord-%237289DA.svg?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/rcnSCGr6tx) [![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-orange?style=for-the-badge)](LICENSE-MIT)
 
 ---
 
@@ -25,25 +25,25 @@ Open-source haptic app and mod manager for **Meta Quest Standalone VR**, **Linux
 ## Installation
 
 ### Meta Quest (Standalone APK)
-1. Download `LibreHapticsPlayerLite-0.5.6-arm64.apk` from **[GitHub Releases](../../releases)**.
+1. Download `LibreHapticsPlayerLite-*-arm64.apk` from **[GitHub Releases](https://github.com/LibreHaptics/LibreHaptics/releases/latest)**.
 2. Verify the checksum against the accompanying `.sha256` file (optional).
 3. Install on Meta Quest via SideQuest or ADB:
    ```bash
-   adb install -r LibreHapticsPlayerLite-0.5.6-arm64.apk
+   adb install -r LibreHapticsPlayerLite-*-arm64.apk
    ```
 4. Launch **LibreHaptics Player Lite** from *Unknown Sources* on Quest and grant Bluetooth / Notification permissions when prompted.
 
 ### Linux (Desktop)
-1. Download `LibreHaptics-0.5.6-x86_64.AppImage` or `LibreHaptics-0.5.6-linux-x64.tar.gz` from **[GitHub Releases](../../releases)**.
+1. Download `LibreHaptics-*-x86_64.AppImage` or `LibreHaptics-*-linux-x64.tar.gz` from **[GitHub Releases](https://github.com/LibreHaptics/LibreHaptics/releases/latest)**.
 2. Make the AppImage executable and run it:
    ```bash
-   chmod +x LibreHaptics-0.5.6-x86_64.AppImage
-   ./LibreHaptics-0.5.6-x86_64.AppImage
+   chmod +x LibreHaptics-*-x86_64.AppImage
+   ./LibreHaptics-*-x86_64.AppImage
    ```
    If using the `.tar.gz` archive, extract it and optionally run `./install-desktop-entry.sh` to add a launcher icon.
 
 ### Windows (Desktop)
-1. Download `LibreHaptics-0.5.6-win-x64.zip` from **[GitHub Releases](../../releases)**.
+1. Download `LibreHaptics-*-win-x64.zip` from **[GitHub Releases](https://github.com/LibreHaptics/LibreHaptics/releases/latest)**.
 2. Extract the archive and run `LibreHaptics.exe`.
 
 ## Building from Source
