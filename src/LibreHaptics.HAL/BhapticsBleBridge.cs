@@ -16,7 +16,7 @@ public sealed record BhapticsBridgeOptions
     public double NotifyBatteryPollIntervalMs { get; init; } = 60_000.0;
     public double FallbackBatteryPollIntervalMs { get; init; } = 15_000.0;
     public int EmergencyRetryDelayMs { get; init; } = 20;
-    public int DisposeEmergencyWaitMs { get; init; } = 70;
+    public int DisposeEmergencyWaitMs { get; init; } = 200;
     public int[] ReconnectDelaysMs { get; init; } = [3_000, 6_000, 12_000];
 }
 
@@ -42,6 +42,7 @@ public sealed class BhapticsBleBridge : IHardwareBridge
 
     private readonly object _lifecycleLock = new();
     private readonly object _txLock = new();
+    private readonly object _diagLock = new();
     private readonly SemaphoreSlim _wakeSignal = new(0, 1);
     private readonly ManualResetEventSlim _emergencyFlushedEvent = new(true);
 
@@ -77,8 +78,16 @@ public sealed class BhapticsBleBridge : IHardwareBridge
     private volatile bool _pendingEmergencyZero;
     private volatile bool _manualShutdown;
     private volatile bool _isConnecting;
+    private volatile bool _lastEmergencyStopDelivered;
     private int _intensityPct;
-    private int _reconnectAttempts;
+    private long _totalWrites;
+    private long _failedWrites;
+    private long _timeoutWrites;
+    private int _consecutiveWriteFailures;
+    private long _lastWriteErrorReportTickMs;
+    private double _avgWriteDurationMs;
+    private BleWriteFailureReason _lastFailureReason;
+    private string? _lastFailureDetail;
     private bool _disposed;
 
     public BhapticsDeviceModel DeviceModel { get; }
@@ -94,6 +103,22 @@ public sealed class BhapticsBleBridge : IHardwareBridge
     public byte BatteryLevelPct { get; private set; }
     public bool HasBatteryReading { get; private set; }
     public string? LastError { get; private set; }
+    public bool LastEmergencyStopDelivered => _lastEmergencyStopDelivered;
+
+    public BleTransportDiagnostics GetDiagnostics()
+    {
+        lock (_diagLock)
+        {
+            return new BleTransportDiagnostics(
+                _totalWrites,
+                _failedWrites,
+                _timeoutWrites,
+                _avgWriteDurationMs,
+                _lastFailureReason,
+                _lastFailureDetail,
+                _lastEmergencyStopDelivered);
+        }
+    }
 
     public byte IntensityPct
     {
@@ -222,25 +247,40 @@ public sealed class BhapticsBleBridge : IHardwareBridge
         return true;
     }
 
-    public async Task<bool> ConnectAsync(string address, CancellationToken ct = default)
+    public Task<bool> ConnectAsync(string address, CancellationToken ct = default)
+    {
+        if (_disposed || string.IsNullOrWhiteSpace(address))
+            return Task.FromResult(false);
+
+        CancelReconnectLoop();
+        return ConnectInternalAsync(address, isReconnectAttempt: false, ct);
+    }
+
+    private async Task<bool> ConnectInternalAsync(string address, bool isReconnectAttempt, CancellationToken ct)
     {
         if (_disposed || string.IsNullOrWhiteSpace(address))
             return false;
 
         string normalized = address.Trim();
         TargetDeviceAddress = normalized;
-        _manualShutdown = false;
-        CancelReconnectLoop();
+        if (!isReconnectAttempt)
+        {
+            _manualShutdown = false;
+        }
+        else if (_manualShutdown)
+        {
+            return false;
+        }
+
         EnsureWriterLoopStarted();
 
         CancellationTokenSource linkedCts;
         lock (_lifecycleLock)
         {
-            if (_disposed)
+            if (_disposed || (isReconnectAttempt && _manualShutdown))
                 return false;
 
-            _connectCts?.Cancel();
-            _connectCts?.Dispose();
+            try { _connectCts?.Cancel(); } catch { }
             _connectCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             linkedCts = _connectCts;
             _isConnecting = true;
@@ -266,7 +306,6 @@ public sealed class BhapticsBleBridge : IHardwareBridge
 
             await SetupBatteryAsync(linkedCts.Token).ConfigureAwait(false);
 
-            _reconnectAttempts = 0;
             _isConnecting = false;
             _isConnected = true;
             ConnectionStateChanged?.Invoke(true);
@@ -283,6 +322,15 @@ public sealed class BhapticsBleBridge : IHardwareBridge
             _isConnecting = false;
             ReportError($"BLE connection to {normalized} failed: {ex.Message}");
             return false;
+        }
+        finally
+        {
+            lock (_lifecycleLock)
+            {
+                if (ReferenceEquals(_connectCts, linkedCts))
+                    _connectCts = null;
+            }
+            linkedCts.Dispose();
         }
     }
 
@@ -302,8 +350,13 @@ public sealed class BhapticsBleBridge : IHardwareBridge
     {
         if (_transport.IsConnected)
         {
-            _emergencyFlushedEvent.Reset();
+            _lastEmergencyStopDelivered = false;
+            try { _emergencyFlushedEvent.Reset(); } catch (ObjectDisposedException) { }
             _pendingEmergencyZero = true;
+        }
+        else
+        {
+            _lastEmergencyStopDelivered = false;
         }
 
         _latch.Reset();
@@ -312,6 +365,11 @@ public sealed class BhapticsBleBridge : IHardwareBridge
     }
 
     public void Shutdown()
+    {
+        _ = ShutdownAndReturnPendingWriter();
+    }
+
+    private Task? ShutdownAndReturnPendingWriter()
     {
         _manualShutdown = true;
         CancelReconnectLoop();
@@ -331,7 +389,7 @@ public sealed class BhapticsBleBridge : IHardwareBridge
 
         _isConnected = false;
         _isConnecting = false;
-        StopWriterLoop();
+        Task? pendingWriter = StopWriterLoop();
 
         try
         {
@@ -345,6 +403,7 @@ public sealed class BhapticsBleBridge : IHardwareBridge
         HasBatteryReading = false;
         _hasBatteryCharacteristic = false;
         _batteryNotifyEnabled = false;
+        return pendingWriter;
     }
 
     private async Task SetupBatteryAsync(CancellationToken ct)
@@ -411,7 +470,7 @@ public sealed class BhapticsBleBridge : IHardwareBridge
         }
     }
 
-    private void StopWriterLoop()
+    private Task? StopWriterLoop()
     {
         CancellationTokenSource? cts;
         Task? writerTask;
@@ -430,12 +489,39 @@ public sealed class BhapticsBleBridge : IHardwareBridge
             SignalWriter();
         }
 
+        bool exited = true;
         if (writerTask != null)
         {
-            try { writerTask.Wait(350); } catch { }
+            try
+            {
+                exited = writerTask.Wait(500);
+            }
+            catch
+            {
+                exited = writerTask.IsCompleted;
+            }
         }
 
-        cts?.Dispose();
+        if (exited || writerTask == null)
+        {
+            try { cts?.Dispose(); } catch { }
+            return null;
+        }
+
+        if (cts != null)
+        {
+            _ = writerTask.ContinueWith(
+                static (_, state) =>
+                {
+                    try { ((CancellationTokenSource)state!).Dispose(); } catch { }
+                },
+                cts,
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        }
+
+        return writerTask;
     }
 
     private async Task WriterLoopAsync(CancellationToken ct)
@@ -451,8 +537,9 @@ public sealed class BhapticsBleBridge : IHardwareBridge
                 {
                     if (!readyToTx)
                     {
+                        _lastEmergencyStopDelivered = false;
                         _pendingEmergencyZero = false;
-                        _emergencyFlushedEvent.Set();
+                        try { _emergencyFlushedEvent.Set(); } catch (ObjectDisposedException) { }
                     }
                     else
                     {
@@ -490,8 +577,9 @@ public sealed class BhapticsBleBridge : IHardwareBridge
                             }
                         }
 
+                        _lastEmergencyStopDelivered = sentEmergency;
                         _pendingEmergencyZero = false;
-                        _emergencyFlushedEvent.Set();
+                        try { _emergencyFlushedEvent.Set(); } catch (ObjectDisposedException) { }
                         if (sentEmergency)
                             continue;
                     }
@@ -751,25 +839,95 @@ public sealed class BhapticsBleBridge : IHardwareBridge
         byte[] buffer,
         CancellationToken ct)
     {
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter((int)Math.Ceiling(Math.Max(20.0, _options.WriteTimeoutMs)));
+        long startTicks = Stopwatch.GetTimestamp();
+
         try
         {
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeoutCts.CancelAfter((int)Math.Ceiling(Math.Max(20.0, _options.WriteTimeoutMs)));
-            return await _transport
-                .WriteWithoutResponseAsync(serviceUuid, charUuid, buffer.AsMemory(), timeoutCts.Token)
+            BleWriteResult result = await _transport
+                .WriteWithoutResponseDetailedAsync(serviceUuid, charUuid, buffer.AsMemory(), timeoutCts.Token)
                 .ConfigureAwait(false);
+            double elapsedMs = Math.Max(0.0, (Stopwatch.GetTimestamp() - startTicks) * 1000.0 / Stopwatch.Frequency);
+
+            if (!result.Success &&
+                result.FailureReason == BleWriteFailureReason.Cancelled &&
+                !ct.IsCancellationRequested &&
+                timeoutCts.IsCancellationRequested)
+            {
+                result = BleWriteResult.Fail(
+                    BleWriteFailureReason.Timeout,
+                    $"BLE write timed out after {_options.WriteTimeoutMs:F0} ms.");
+            }
+
+            RecordWriteDiagnostics(in result, elapsedMs);
+            return result.Success;
         }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested && timeoutCts.IsCancellationRequested)
         {
+            double elapsedMs = Math.Max(0.0, (Stopwatch.GetTimestamp() - startTicks) * 1000.0 / Stopwatch.Frequency);
+            RecordWriteDiagnostics(
+                BleWriteResult.Fail(BleWriteFailureReason.Timeout, $"BLE write timed out after {_options.WriteTimeoutMs:F0} ms."),
+                elapsedMs);
             return false;
         }
         catch (OperationCanceledException)
         {
+            double elapsedMs = Math.Max(0.0, (Stopwatch.GetTimestamp() - startTicks) * 1000.0 / Stopwatch.Frequency);
+            RecordWriteDiagnostics(BleWriteResult.Fail(BleWriteFailureReason.Cancelled), elapsedMs);
             return false;
         }
-        catch
+        catch (Exception ex)
         {
+            double elapsedMs = Math.Max(0.0, (Stopwatch.GetTimestamp() - startTicks) * 1000.0 / Stopwatch.Frequency);
+            RecordWriteDiagnostics(
+                BleWriteResult.Fail(BleWriteFailureReason.TransportException, $"{ex.GetType().Name}: {ex.Message}"),
+                elapsedMs);
             return false;
+        }
+    }
+
+    private void RecordWriteDiagnostics(in BleWriteResult result, double elapsedMs)
+    {
+        string? rateLimitedError = null;
+        lock (_diagLock)
+        {
+            _totalWrites++;
+            _avgWriteDurationMs = _totalWrites == 1
+                ? elapsedMs
+                : (_avgWriteDurationMs * 0.8) + (elapsedMs * 0.2);
+
+            if (result.Success)
+            {
+                _consecutiveWriteFailures = 0;
+            }
+            else
+            {
+                _failedWrites++;
+                if (result.FailureReason == BleWriteFailureReason.Timeout)
+                    _timeoutWrites++;
+
+                _lastFailureReason = result.FailureReason;
+                _lastFailureDetail = result.ErrorDetail;
+
+                if (result.FailureReason != BleWriteFailureReason.Cancelled)
+                {
+                    _consecutiveWriteFailures++;
+                    long nowMs = Environment.TickCount64;
+                    if (_consecutiveWriteFailures >= 5 && nowMs - _lastWriteErrorReportTickMs >= 5000)
+                    {
+                        _lastWriteErrorReportTickMs = nowMs;
+                        rateLimitedError = string.IsNullOrWhiteSpace(result.ErrorDetail)
+                            ? $"bHaptics BLE write failing ({result.FailureReason})."
+                            : $"bHaptics BLE write failing ({result.FailureReason}): {result.ErrorDetail}";
+                    }
+                }
+            }
+        }
+
+        if (rateLimitedError != null)
+        {
+            ReportError(rateLimitedError);
         }
     }
 
@@ -924,7 +1082,7 @@ public sealed class BhapticsBleBridge : IHardwareBridge
         _hasBatteryCharacteristic = false;
         _batteryNotifyEnabled = false;
         _pendingEmergencyZero = false;
-        _emergencyFlushedEvent.Set();
+        try { _emergencyFlushedEvent.Set(); } catch (ObjectDisposedException) { }
         _latch.Reset();
         ClearTxStateLocked();
 
@@ -942,34 +1100,46 @@ public sealed class BhapticsBleBridge : IHardwareBridge
     private void ScheduleReconnect()
     {
         int[] delays = _options.ReconnectDelaysMs;
-        if (delays == null || delays.Length == 0)
+        if (delays == null || delays.Length == 0 || _manualShutdown || _disposed)
             return;
 
-        int attemptIndex = Interlocked.Increment(ref _reconnectAttempts) - 1;
-        if (attemptIndex < 0 || attemptIndex >= delays.Length)
-            return;
-
-        int delayMs = Math.Max(1, delays[attemptIndex]);
-        string? target = TargetDeviceAddress;
-        if (string.IsNullOrWhiteSpace(target))
+        string? initialTarget = TargetDeviceAddress;
+        if (string.IsNullOrWhiteSpace(initialTarget))
             return;
 
         CancelReconnectLoop();
         var cts = new CancellationTokenSource();
-        _reconnectCts = cts;
+        var oldCts = Interlocked.Exchange(ref _reconnectCts, cts);
+        try { oldCts?.Cancel(); } catch { }
+
+        CancellationToken token = cts.Token;
 
         _ = Task.Run(async () =>
         {
             try
             {
-                await Task.Delay(delayMs, cts.Token).ConfigureAwait(false);
-                if (!_manualShutdown && !_disposed && !IsConnected)
+                for (int i = 0; i < delays.Length; i++)
                 {
-                    await ConnectAsync(target, cts.Token).ConfigureAwait(false);
+                    await Task.Delay(Math.Max(1, delays[i]), token).ConfigureAwait(false);
+                    if (_manualShutdown || _disposed || IsConnected || token.IsCancellationRequested)
+                        return;
+
+                    string? target = TargetDeviceAddress;
+                    if (string.IsNullOrWhiteSpace(target))
+                        return;
+
+                    bool ok = await ConnectInternalAsync(target, isReconnectAttempt: true, token).ConfigureAwait(false);
+                    if (ok)
+                        return;
                 }
             }
             catch (OperationCanceledException)
             {
+            }
+            finally
+            {
+                Interlocked.CompareExchange(ref _reconnectCts, null, cts);
+                try { cts.Dispose(); } catch { }
             }
         });
     }
@@ -980,17 +1150,20 @@ public sealed class BhapticsBleBridge : IHardwareBridge
         if (cts != null)
         {
             try { cts.Cancel(); } catch { }
-            cts.Dispose();
         }
     }
 
     private void CancelConnectAttempt()
     {
-        var cts = Interlocked.Exchange(ref _connectCts, null);
+        CancellationTokenSource? cts;
+        lock (_lifecycleLock)
+        {
+            cts = _connectCts;
+        }
+
         if (cts != null)
         {
             try { cts.Cancel(); } catch { }
-            cts.Dispose();
         }
     }
 
@@ -1090,7 +1263,7 @@ public sealed class BhapticsBleBridge : IHardwareBridge
             return;
         _disposed = true;
 
-        Shutdown();
+        Task? pendingWriter = ShutdownAndReturnPendingWriter();
 
         _transport.ConnectionStateChanged -= OnTransportConnectionStateChanged;
         _transport.CharacteristicNotificationReceived -= OnCharacteristicNotification;
@@ -1103,7 +1276,24 @@ public sealed class BhapticsBleBridge : IHardwareBridge
         if (_ownsScanner)
             _scanner.Dispose();
 
-        _wakeSignal.Dispose();
-        _emergencyFlushedEvent.Dispose();
+        if (pendingWriter == null || pendingWriter.IsCompleted)
+        {
+            _wakeSignal.Dispose();
+            _emergencyFlushedEvent.Dispose();
+        }
+        else
+        {
+            _ = pendingWriter.ContinueWith(
+                static (_, state) =>
+                {
+                    var (wake, flushed) = ((SemaphoreSlim, ManualResetEventSlim))state!;
+                    try { wake.Dispose(); } catch { }
+                    try { flushed.Dispose(); } catch { }
+                },
+                (_wakeSignal, _emergencyFlushedEvent),
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        }
     }
 }

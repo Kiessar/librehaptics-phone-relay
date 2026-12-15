@@ -61,13 +61,14 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty] private string _packetHistoryFilePath = string.Empty;
     [ObservableProperty] private byte[] _liveVestLevels = new byte[42];
     [ObservableProperty] private string _activeVestChannelsText = "ACTIVE: 0/40";
-    [ObservableProperty] private string _appVersionText = "v0.5.5";
+    [ObservableProperty] private string _appVersionText = "v0.5.6";
 
     // --- Debug tab diagnostics ---
     [ObservableProperty] private string _shmStatusText = "SHM: inactive";
     [ObservableProperty] private string _udpStatusText = "UDP :19800 listening";
     [ObservableProperty] private string _clockStatusText = "Idle (0 Hz)";
     [ObservableProperty] private string _safetySummaryText = "Clamped: 0 · Anti-tetanus: 0 · Watchdog: 0";
+    [ObservableProperty] private string _bleDiagnosticsText = "BLE TX: idle";
     [ObservableProperty] private string _trackedGameProcessText = "Process monitor: idle";
     [ObservableProperty] private string _globalHotkeyStatusText = string.Empty;
 
@@ -466,6 +467,14 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             : "UDP ingress inactive";
         SafetySummaryText = $"Clamped: {dto.SafetyClampedCount} · Anti-tetanus: {dto.SafetyAntiTetanusCount} · Watchdog: {dto.SafetyWatchdogCount}" +
                             (dto.SafetyAntiTetanusResting ? " [RESTING]" : string.Empty);
+        string bleBase = dto.BleTotalWrites > 0
+            ? $"BLE TX: {dto.BleTotalWrites - dto.BleFailedWrites} ok · {dto.BleFailedWrites} fail ({dto.BleTimeoutWrites} timeout) · {dto.BleAverageWriteMs:F1} ms avg"
+            : "BLE TX: idle";
+        if (!string.IsNullOrWhiteSpace(dto.BleLastFailureSummary))
+            bleBase += $" · Last: {dto.BleLastFailureSummary}";
+        if (dto.LoomQueueDroppedEvents > 0)
+            bleBase += $" · Queue drops: {dto.LoomQueueDroppedEvents}";
+        BleDiagnosticsText = bleBase;
         TrackedGameProcessText = !string.IsNullOrWhiteSpace(dto.TrackedGameProcessName)
             ? $"Tracked process: {dto.TrackedGameProcessName}"
             : "Tracked process: none";

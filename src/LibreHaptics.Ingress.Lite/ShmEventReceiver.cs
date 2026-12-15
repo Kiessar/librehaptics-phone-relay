@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.IO.MemoryMappedFiles;
 using System.Runtime.InteropServices;
 using LibreHaptics.Common.ABI;
@@ -12,9 +13,19 @@ namespace LibreHaptics.Ingress.Lite;
 /// </summary>
 public sealed unsafe class ShmEventReceiver : IDisposable
 {
+    private static readonly ConcurrentDictionary<string, byte> ActiveChannels = new(StringComparer.Ordinal);
+
     private readonly LoomLiteEngine _engine;
     private readonly object _lifecycleLock = new();
     private readonly object _telemetryLock = new();
+    private readonly bool _allowCrossUserAccess;
+    private readonly int _stopJoinTimeoutMs;
+    private readonly string _channelOwnerKey;
+
+    private FileStream? _ownerLockStream;
+    private string? _ownerLockPath;
+    private Mutex? _windowsOwnerMutex;
+    private bool _ownsChannel;
 
     private FileStream? _fileStream;
     private MemoryMappedFile? _mmf;
@@ -24,6 +35,8 @@ public sealed unsafe class ShmEventReceiver : IDisposable
 
     private volatile bool _isReady;
     private bool _stopping;
+    private bool _pollLoopActive;
+    private bool _deferredCleanupPending;
     private bool _disposed;
 
     private long _receivedPacketCount;
@@ -52,9 +65,13 @@ public sealed unsafe class ShmEventReceiver : IDisposable
     public ShmEventReceiver(
         LoomLiteEngine engine,
         string? channelName = null,
-        string? customShmFilePath = null)
+        string? customShmFilePath = null,
+        bool allowCrossUserAccess = false,
+        int stopJoinTimeoutMs = 1500)
     {
         _engine = engine ?? throw new ArgumentNullException(nameof(engine));
+        _allowCrossUserAccess = allowCrossUserAccess;
+        _stopJoinTimeoutMs = Math.Clamp(stopJoinTimeoutMs, 50, 10_000);
 
         if (!string.IsNullOrWhiteSpace(customShmFilePath))
         {
@@ -78,6 +95,10 @@ public sealed unsafe class ShmEventReceiver : IDisposable
                 fileName = LH_IpcConstants.PosixShmFileName;
             BackingFilePath = Path.Combine("/dev/shm", fileName);
         }
+
+        _channelOwnerKey = !string.IsNullOrEmpty(BackingFilePath)
+            ? $"FILE:{Path.GetFullPath(BackingFilePath)}"
+            : $"WIN:{ChannelName.ToUpperInvariant()}";
     }
 
     public void Start()
@@ -87,37 +108,64 @@ public sealed unsafe class ShmEventReceiver : IDisposable
             ObjectDisposedException.ThrowIf(_disposed, this);
             if (_pollThread != null)
                 return;
+            if (_pollLoopActive || _deferredCleanupPending)
+                throw new InvalidOperationException($"Shared memory channel '{ChannelName}' is still shutting down.");
+
+            if (!ActiveChannels.TryAdd(_channelOwnerKey, 0))
+            {
+                throw new InvalidOperationException($"Shared memory channel '{ChannelName}' is already owned by another receiver.");
+            }
+
+            _ownsChannel = true;
 
             try
             {
+                AcquireOsOwnershipLocked();
+
                 if (!string.IsNullOrEmpty(BackingFilePath))
                 {
+                    RejectSymlinkPath(BackingFilePath);
+
                     string? parent = Path.GetDirectoryName(BackingFilePath);
                     if (!string.IsNullOrEmpty(parent))
                         Directory.CreateDirectory(parent);
 
-                    _fileStream = new FileStream(
-                        BackingFilePath,
-                        FileMode.OpenOrCreate,
-                        FileAccess.ReadWrite,
-                        FileShare.ReadWrite);
-                    _fileStream.SetLength(LH_IpcConstants.TotalMemorySize);
-
                     if (!OperatingSystem.IsWindows())
                     {
+                        UnixFileMode targetMode = _allowCrossUserAccess
+                            ? (UnixFileMode.UserRead | UnixFileMode.UserWrite |
+                               UnixFileMode.GroupRead | UnixFileMode.GroupWrite |
+                               UnixFileMode.OtherRead | UnixFileMode.OtherWrite)
+                            : (UnixFileMode.UserRead | UnixFileMode.UserWrite);
+
+                        var options = new FileStreamOptions
+                        {
+                            Mode = FileMode.OpenOrCreate,
+                            Access = FileAccess.ReadWrite,
+                            Share = FileShare.ReadWrite,
+                            UnixCreateMode = targetMode
+                        };
+                        _fileStream = new FileStream(BackingFilePath, options);
+
                         try
                         {
-                            File.SetUnixFileMode(
-                                BackingFilePath,
-                                UnixFileMode.UserRead | UnixFileMode.UserWrite |
-                                UnixFileMode.GroupRead | UnixFileMode.GroupWrite |
-                                UnixFileMode.OtherRead | UnixFileMode.OtherWrite);
+                            File.SetUnixFileMode(BackingFilePath, targetMode);
                         }
                         catch
                         {
-                            // Best-effort permissions adjustment; umask may still allow owner RW
+                            // Best-effort tightening for pre-existing files; creation mode already enforces targetMode
                         }
                     }
+                    else
+                    {
+                        _fileStream = new FileStream(
+                            BackingFilePath,
+                            FileMode.OpenOrCreate,
+                            FileAccess.ReadWrite,
+                            FileShare.ReadWrite);
+                    }
+
+                    _fileStream.SetLength(LH_IpcConstants.TotalMemorySize);
 
                     _mmf = MemoryMappedFile.CreateFromFile(
                         _fileStream,
@@ -170,6 +218,8 @@ public sealed unsafe class ShmEventReceiver : IDisposable
 
                 Volatile.Write(ref _stopping, false);
                 _isReady = true;
+                _deferredCleanupPending = false;
+                _pollLoopActive = true;
 
                 _pollThread = new Thread(PollLoop)
                 {
@@ -181,10 +231,115 @@ public sealed unsafe class ShmEventReceiver : IDisposable
             }
             catch
             {
-                CleanupMappingsLocked(deleteBackingFile: true);
+                _pollLoopActive = false;
+                _pollThread = null;
+                _isReady = false;
+                bool deleteBacking = _ownerLockStream != null || _windowsOwnerMutex != null;
+                CleanupMappingsLocked(deleteBackingFile: deleteBacking);
                 throw;
             }
         }
+    }
+
+    private void AcquireOsOwnershipLocked()
+    {
+        if (!string.IsNullOrEmpty(BackingFilePath))
+        {
+            string? parent = Path.GetDirectoryName(BackingFilePath);
+            if (!string.IsNullOrEmpty(parent))
+                Directory.CreateDirectory(parent);
+
+            string lockPath = BackingFilePath + ".lock";
+            RejectSymlinkPath(lockPath);
+
+            try
+            {
+                if (!OperatingSystem.IsWindows())
+                {
+                    var lockOptions = new FileStreamOptions
+                    {
+                        Mode = FileMode.OpenOrCreate,
+                        Access = FileAccess.ReadWrite,
+                        Share = FileShare.None,
+                        UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite
+                    };
+                    _ownerLockStream = new FileStream(lockPath, lockOptions);
+                    try
+                    {
+                        File.SetUnixFileMode(lockPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+                    }
+                    catch
+                    {
+                    }
+                }
+                else
+                {
+                    _ownerLockStream = new FileStream(
+                        lockPath,
+                        FileMode.OpenOrCreate,
+                        FileAccess.ReadWrite,
+                        FileShare.None);
+                }
+
+                _ownerLockPath = lockPath;
+            }
+            catch (IOException ex)
+            {
+                throw new InvalidOperationException(
+                    $"Shared memory channel '{ChannelName}' is already owned by another active receiver.",
+                    ex);
+            }
+        }
+        else if (OperatingSystem.IsWindows())
+        {
+            string mutexName = $"Local\\LH_ShmOwner_{SanitizeMutexName(ChannelName)}";
+            var mutex = new Mutex(initiallyOwned: false, name: mutexName);
+            bool acquired = false;
+            try
+            {
+                try
+                {
+                    acquired = mutex.WaitOne(0);
+                }
+                catch (AbandonedMutexException)
+                {
+                    // Previous owner exited unexpectedly; we now hold exclusive ownership
+                    acquired = true;
+                }
+
+                if (!acquired)
+                {
+                    throw new InvalidOperationException(
+                        $"Shared memory channel '{ChannelName}' is already owned by another active receiver.");
+                }
+
+                _windowsOwnerMutex = mutex;
+            }
+            catch
+            {
+                mutex.Dispose();
+                throw;
+            }
+        }
+    }
+
+    private static void RejectSymlinkPath(string path)
+    {
+        if (File.Exists(path) && new FileInfo(path).LinkTarget != null)
+        {
+            throw new IOException($"Refusing to open symbolic link at shared memory path '{path}'.");
+        }
+    }
+
+    private static string SanitizeMutexName(string name)
+    {
+        Span<char> buffer = stackalloc char[Math.Min(name.Length, 128)];
+        for (int i = 0; i < buffer.Length; i++)
+        {
+            char c = name[i];
+            buffer[i] = char.IsLetterOrDigit(c) || c is '_' or '-' or '.' ? c : '_';
+        }
+        return new string(buffer);
     }
 
     /// <summary>
@@ -206,80 +361,97 @@ public sealed unsafe class ShmEventReceiver : IDisposable
     private void PollLoop()
     {
         int idleIterations = 0;
+        Span<byte> localPacket = stackalloc byte[LH_EventPacket.PacketSizeBytes];
 
-        while (!Volatile.Read(ref _stopping))
+        try
         {
-            byte* basePtr = _basePtr;
-            if (basePtr == null)
-                break;
-
-            LH_IPCHeader* header = (LH_IPCHeader*)basePtr;
-            uint capacity = header->ring_capacity;
-            if (capacity == 0 || capacity > LH_IpcConstants.DefaultRingCapacity)
-                capacity = LH_IpcConstants.DefaultRingCapacity;
-
-            uint head = Volatile.Read(ref header->ring_head);
-            uint tail = Volatile.Read(ref header->ring_tail);
-
-            uint producerDrops = Volatile.Read(ref header->dropped_packets);
-            long totalDrops = producerDrops + Interlocked.Read(ref _consumerOverrunDropped);
-            Interlocked.Exchange(ref _droppedPacketCount, totalDrops);
-
-            if (head == tail)
+            while (!Volatile.Read(ref _stopping))
             {
-                idleIterations++;
-                if (idleIterations < 50)
+                byte* basePtr = _basePtr;
+                if (basePtr == null)
+                    break;
+
+                LH_IPCHeader* header = (LH_IPCHeader*)basePtr;
+                uint capacity = header->ring_capacity;
+                if (capacity == 0 || capacity > LH_IpcConstants.DefaultRingCapacity)
+                    capacity = LH_IpcConstants.DefaultRingCapacity;
+
+                uint head = Volatile.Read(ref header->ring_head);
+                uint tail = Volatile.Read(ref header->ring_tail);
+
+                uint producerDrops = Volatile.Read(ref header->dropped_packets);
+                long totalDrops = producerDrops + Interlocked.Read(ref _consumerOverrunDropped);
+                Interlocked.Exchange(ref _droppedPacketCount, totalDrops);
+
+                if (head == tail)
                 {
-                    Thread.SpinWait(64);
+                    idleIterations++;
+                    if (idleIterations < 50)
+                    {
+                        Thread.SpinWait(64);
+                    }
+                    else if (idleIterations < 150)
+                    {
+                        Thread.Yield();
+                    }
+                    else
+                    {
+                        Thread.Sleep(1);
+                    }
+                    continue;
                 }
-                else if (idleIterations < 150)
+
+                idleIterations = 0;
+
+                // Acquire barrier: ensure slot writes performed before ring_head update are visible
+                Thread.MemoryBarrier();
+
+                uint available = unchecked(head - tail);
+                if (available > capacity)
                 {
-                    Thread.Yield();
+                    uint skipped = available - capacity;
+                    tail = unchecked(head - capacity);
+                    long overrun = Interlocked.Add(ref _consumerOverrunDropped, skipped);
+                    Interlocked.Exchange(ref _droppedPacketCount, producerDrops + overrun);
                 }
-                else
+
+                HashSet<uint>? overriddenHashes = null;
+                int processedInBatch = 0;
+
+                while (tail != head &&
+                       processedInBatch < (int)capacity &&
+                       !Volatile.Read(ref _stopping))
                 {
-                    Thread.Sleep(1);
+                    uint slotIndex = tail % capacity;
+                    byte* slotPtr = basePtr + LH_IpcConstants.RingOffset + ((int)slotIndex * LH_EventPacket.PacketSizeBytes);
+                    new ReadOnlySpan<byte>(slotPtr, LH_EventPacket.PacketSizeBytes).CopyTo(localPacket);
+                    PacketBatchDispatcher.DispatchPacket(
+                        _engine,
+                        localPacket,
+                        ref overriddenHashes,
+                        ActiveGameAnnounced);
+
+                    tail = unchecked(tail + 1);
+                    processedInBatch++;
                 }
-                continue;
+
+                // Release barrier before updating ring_tail so producers only see freed slots
+                Thread.MemoryBarrier();
+                Volatile.Write(ref header->ring_tail, tail);
+                Interlocked.Add(ref _receivedPacketCount, processedInBatch);
             }
-
-            idleIterations = 0;
-
-            // Acquire barrier: ensure slot writes performed before ring_head update are visible
-            Thread.MemoryBarrier();
-
-            uint available = unchecked(head - tail);
-            if (available > capacity)
+        }
+        finally
+        {
+            lock (_lifecycleLock)
             {
-                uint skipped = available - capacity;
-                tail = unchecked(head - capacity);
-                long overrun = Interlocked.Add(ref _consumerOverrunDropped, skipped);
-                Interlocked.Exchange(ref _droppedPacketCount, producerDrops + overrun);
+                _pollLoopActive = false;
+                if (_deferredCleanupPending)
+                {
+                    _deferredCleanupPending = false;
+                    CleanupMappingsLocked(deleteBackingFile: true);
+                }
             }
-
-            HashSet<uint>? overriddenHashes = null;
-            int processedInBatch = 0;
-
-            while (tail != head &&
-                   processedInBatch < (int)capacity &&
-                   !Volatile.Read(ref _stopping))
-            {
-                uint slotIndex = tail % capacity;
-                byte* slotPtr = basePtr + LH_IpcConstants.RingOffset + ((int)slotIndex * LH_EventPacket.PacketSizeBytes);
-                PacketBatchDispatcher.DispatchPacket(
-                    _engine,
-                    new ReadOnlySpan<byte>(slotPtr, LH_EventPacket.PacketSizeBytes),
-                    ref overriddenHashes,
-                    ActiveGameAnnounced);
-
-                tail = unchecked(tail + 1);
-                processedInBatch++;
-            }
-
-            // Release barrier before updating ring_tail so producers only see freed slots
-            Thread.MemoryBarrier();
-            Volatile.Write(ref header->ring_tail, tail);
-            Interlocked.Add(ref _receivedPacketCount, processedInBatch);
         }
     }
 
@@ -292,23 +464,49 @@ public sealed unsafe class ShmEventReceiver : IDisposable
             Volatile.Write(ref _stopping, true);
             pollThread = _pollThread;
             _pollThread = null;
+
+            lock (_telemetryLock)
+            {
+                if (_basePtr != null)
+                {
+                    try
+                    {
+                        LH_IPCHeader* header = (LH_IPCHeader*)_basePtr;
+                        Volatile.Write(ref header->magic_signature, 0u);
+                        Thread.MemoryBarrier();
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
         }
 
+        bool joined = true;
         if (pollThread != null)
         {
             try
             {
-                pollThread.Join(500);
+                joined = pollThread.Join(_stopJoinTimeoutMs);
             }
             catch
             {
-                // Best effort thread join on shutdown
+                joined = false;
             }
         }
 
         lock (_lifecycleLock)
         {
-            CleanupMappingsLocked(deleteBackingFile: true);
+            if (joined || !_pollLoopActive)
+            {
+                _deferredCleanupPending = false;
+                CleanupMappingsLocked(deleteBackingFile: true);
+            }
+            else
+            {
+                // Keep memory mapped until PollLoop exits to prevent use-after-free on _basePtr
+                _deferredCleanupPending = true;
+            }
         }
     }
 
@@ -348,7 +546,7 @@ public sealed unsafe class ShmEventReceiver : IDisposable
             _fileStream = null;
         }
 
-        if (deleteBackingFile && !string.IsNullOrEmpty(BackingFilePath))
+        if (deleteBackingFile && _ownsChannel && !string.IsNullOrEmpty(BackingFilePath))
         {
             try
             {
@@ -359,6 +557,38 @@ public sealed unsafe class ShmEventReceiver : IDisposable
             {
                 // Safe cleanup; another process might hold an open descriptor temporarily
             }
+        }
+
+        if (_ownerLockStream != null)
+        {
+            try { _ownerLockStream.Dispose(); } catch { }
+            _ownerLockStream = null;
+        }
+
+        if (_ownsChannel && !string.IsNullOrEmpty(_ownerLockPath))
+        {
+            try
+            {
+                if (File.Exists(_ownerLockPath))
+                    File.Delete(_ownerLockPath);
+            }
+            catch
+            {
+            }
+            _ownerLockPath = null;
+        }
+
+        if (_windowsOwnerMutex != null)
+        {
+            try { _windowsOwnerMutex.ReleaseMutex(); } catch { }
+            try { _windowsOwnerMutex.Dispose(); } catch { }
+            _windowsOwnerMutex = null;
+        }
+
+        if (_ownsChannel)
+        {
+            _ownsChannel = false;
+            ActiveChannels.TryRemove(_channelOwnerKey, out _);
         }
     }
 

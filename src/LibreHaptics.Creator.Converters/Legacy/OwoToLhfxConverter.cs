@@ -7,17 +7,15 @@ using LibreHaptics.Core.LHFX.Models;
 namespace LibreHaptics.Creator.Converters.Legacy
 {
     /// <summary>
-    /// Konwerter formatu OWO Skin (.owo text format) do wielomodalnego standardu LHFX v1.0-RC1.
-    /// Zapewnia mapowanie stref mięśniowych (Reguła Parzystości) na współrzędne TCS i warstwy EMS.
-    /// Każdy mięsień z segmentu dostaje własną pod-warstwę EMS (skalowaną procentem pobudzenia),
-    /// a pozycja przestrzenna assetu to centroid ważony wszystkich mięśni.
-    /// Parametry EMS respektują normę IEC 60601-2-10 (Q &lt;= 25 uC przy 100 mA).
+    /// Converts OWO Skin (.owo text format) effects to multimodal LHFX assets, mapping muscle
+    /// zones to TCS coordinates and EMS layers. Software EMS parameters enforce the 25 uC
+    /// reference charge cap (Q &lt;= 25 uC at 100 mA).
     /// </summary>
     public static class OwoToLhfxConverter
     {
         /// <summary>
-        /// Maksymalna bezpieczna szerokość impulsu EMS przy prądzie 100 mA
-        /// (240 us * 100 mA * 1e-3 = 24.0 uC &lt; 25.0 uC limitu IEC 60601-2-10).
+        /// Maximum software pulse width for EMS at 100 mA
+        /// (240 us * 100 mA * 1e-3 = 24.0 uC &lt; 25.0 uC software charge cap).
         /// </summary>
         public const int SafePulseWidthUs = 240;
         public static LhfxAsset Convert(string owoContent, string effectId)

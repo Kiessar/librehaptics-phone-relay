@@ -101,4 +101,58 @@ public sealed class LoomMixerTests
         mixer.NotifyPacket(LH_BusID.CriticalImpact, 0.9f);
         Assert.Equal(0.75f * LoomMixer.DuckFloorGain, mixer.GetEffectiveBusMultiplier(futureBus), 4);
     }
+
+    [Fact]
+    public void PendingEventQueue_UnderFlood_EnforcesCapacityCap_DropsOldest_And_PreservesFreshEvents()
+    {
+        using var engine = new LoomLiteEngine(maxPendingEvents: 32);
+        using var mock = new MockHardwareBridge(DeviceTopologies.CreateBhapticsX40());
+        mock.Initialize();
+        engine.RegisterBridge(mock);
+
+        // Enqueue 100 packets onto back torso (-1), then 5 fresh packets onto front torso (+1)
+        for (int i = 0; i < 100; i++)
+        {
+            var oldBack = LH_EventPacket.CreateKinetic(
+                new Vector3(0f, 0.2f, -1.0f),
+                energy: 0.8f,
+                decayMs: 120f,
+                spreadRadius: 0.4f,
+                bus: LH_BusID.Environment);
+            engine.EnqueuePacket(in oldBack, sourceKey: "old_back");
+        }
+
+        for (int i = 0; i < 5; i++)
+        {
+            var freshFront = LH_EventPacket.CreateKinetic(
+                new Vector3(0f, 0.2f, 1.0f),
+                energy: 0.95f,
+                decayMs: 120f,
+                spreadRadius: 0.4f,
+                bus: LH_BusID.CriticalImpact);
+            engine.EnqueuePacket(in freshFront, sourceKey: "fresh_front");
+        }
+
+        Assert.True(engine.DroppedPendingEventCount >= 73);
+
+        engine.ProcessTick(5.0);
+        Assert.True(engine.ActiveVoiceCount <= 32);
+        Assert.Contains("fresh_front", engine.GetActiveKeys());
+
+        // Verify StopByKey/StopAllVoices keep queue count accurate for subsequent enqueueing
+        var stale = LH_EventPacket.CreateKinetic(new Vector3(0f, 0f, 1f), energy: 0.5f, decayMs: 100f);
+        for (int i = 0; i < 10; i++)
+        {
+            engine.EnqueuePacket(in stale, sourceKey: "stale_key");
+        }
+        Assert.True(engine.StopByKey("stale_key") >= 10);
+        Assert.True(engine.StopAllVoices() >= 0);
+
+        long dropsBeforeCleanBatch = engine.DroppedPendingEventCount;
+        for (int i = 0; i < 20; i++)
+        {
+            engine.EnqueuePacket(in stale, sourceKey: "clean_batch");
+        }
+        Assert.Equal(dropsBeforeCleanBatch, engine.DroppedPendingEventCount);
+    }
 }

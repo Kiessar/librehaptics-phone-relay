@@ -33,7 +33,7 @@ public sealed class GitHubGameCatalogService
         WriteIndented = true
     };
 
-    public GitHubGameCatalogService(string userAgent = "LibreHapticsPlayer/0.5.5", Action<string>? log = null)
+    public GitHubGameCatalogService(string userAgent = "LibreHapticsPlayer/0.5.6", Action<string>? log = null)
     {
         _log = log;
         _http = new HttpClient { Timeout = TimeSpan.FromMinutes(3) };

@@ -544,16 +544,30 @@ public sealed class InProcessLoomController : ILoomRuntimeController
             tg = _trueGearBridge;
         }
 
-        if (tg == null || _host.Engine?.Safety.IsKillSwitchActive == true)
+        var engine = _host.Engine;
+        if (tg == null || engine == null || engine.Safety.IsKillSwitchActive)
             return;
 
         var cfg = PlayerConfigStore.Load(_paths.ConfigDirectory, _capabilities, _paths.DefaultPacksDirectory);
         tg.VestIntensityPct = cfg.TrueGearVestIntensityPct;
         tg.EmsIntensityPct = cfg.TrueGearEmsIntensityPct;
         if (ems)
-            tg.SendTestEmsBothArms();
+        {
+            ushort endMs = (ushort)Math.Clamp(120 + (cfg.TrueGearEmsIntensityPct * 130) / 100, 120, 250);
+            var requested = new EmsFrameParameters(cfg.EmsMaxCurrentMa, FrequencyHz: 80f, PulseWidthUs: 200f, Enabled: true);
+            if (!engine.Safety.TryValidateManualEmsTest(ref requested, endMs))
+            {
+                BroadcastImmediateStatus();
+                return;
+            }
+
+            tg.SendTestEmsBothArms(requested);
+            BroadcastImmediateStatus();
+        }
         else
+        {
             tg.SendTestVibration();
+        }
     }
 
     private void SyncBleBridges(PlayerConfig cfg)
@@ -1233,6 +1247,12 @@ public sealed class InProcessLoomController : ILoomRuntimeController
         byte tgRightBat;
         List<DiscoveredBleDevice> discoveredCopy;
 
+        long totalBleWrites = 0;
+        long failedBleWrites = 0;
+        long timeoutBleWrites = 0;
+        double weightedAvgWriteMs = 0.0;
+        string lastBleFailure = string.Empty;
+
         lock (_bleLock)
         {
             bleConnected = _bleBridge?.IsConnected ?? false;
@@ -1263,6 +1283,11 @@ public sealed class InProcessLoomController : ILoomRuntimeController
             tgRightBat = _trueGearBridge?.RightArmBatteryPct ?? 0;
 
             discoveredCopy = new List<DiscoveredBleDevice>(_discoveredBle);
+
+            AccumulateBleDiagnostics(_bleBridge?.GetDiagnostics(), ref totalBleWrites, ref failedBleWrites, ref timeoutBleWrites, ref weightedAvgWriteMs, ref lastBleFailure);
+            AccumulateBleDiagnostics(_tactosyLeftBridge?.GetDiagnostics(), ref totalBleWrites, ref failedBleWrites, ref timeoutBleWrites, ref weightedAvgWriteMs, ref lastBleFailure);
+            AccumulateBleDiagnostics(_tactosyRightBridge?.GetDiagnostics(), ref totalBleWrites, ref failedBleWrites, ref timeoutBleWrites, ref weightedAvgWriteMs, ref lastBleFailure);
+            AccumulateBleDiagnostics(_trueGearBridge?.GetDiagnostics(), ref totalBleWrites, ref failedBleWrites, ref timeoutBleWrites, ref weightedAvgWriteMs, ref lastBleFailure);
         }
 
         List<AudioCaptureDeviceInfo> audioDevicesCopy;
@@ -1301,8 +1326,40 @@ public sealed class InProcessLoomController : ILoomRuntimeController
             ShmDroppedPackets = _host.ShmDroppedPackets,
             ShmReceivedPackets = _host.ShmReceivedPackets,
             TrackedGameProcessName = trackedSummary,
-            GlobalHotkeyStatus = _hotkeyService.StatusText
+            GlobalHotkeyStatus = _hotkeyService.StatusText,
+            BleTotalWrites = totalBleWrites,
+            BleFailedWrites = failedBleWrites,
+            BleTimeoutWrites = timeoutBleWrites,
+            BleAverageWriteMs = totalBleWrites > 0 ? weightedAvgWriteMs / totalBleWrites : 0.0,
+            BleLastFailureSummary = lastBleFailure
         };
+    }
+
+    private static void AccumulateBleDiagnostics(
+        BleTransportDiagnostics? diag,
+        ref long totalWrites,
+        ref long failedWrites,
+        ref long timeoutWrites,
+        ref double weightedAvgMs,
+        ref string lastFailure)
+    {
+        if (!diag.HasValue)
+            return;
+
+        var d = diag.Value;
+        totalWrites += d.TotalWrites;
+        failedWrites += d.FailedWrites;
+        timeoutWrites += d.TimeoutWrites;
+        if (d.TotalWrites > 0 && d.AverageWriteDurationMs > 0.0)
+        {
+            weightedAvgMs += d.AverageWriteDurationMs * d.TotalWrites;
+        }
+        if (d.LastFailureReason != BleWriteFailureReason.None)
+        {
+            lastFailure = string.IsNullOrWhiteSpace(d.LastFailureDetail)
+                ? d.LastFailureReason.ToString()
+                : $"{d.LastFailureReason}: {d.LastFailureDetail}";
+        }
     }
 
     public void Dispose()

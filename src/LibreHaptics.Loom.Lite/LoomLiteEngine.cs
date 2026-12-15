@@ -57,6 +57,7 @@ public readonly record struct VoiceEnvelopeOverride(
 public sealed class LoomLiteEngine : IDisposable
 {
     public const int MaxPolyphonyPerBus = 16;
+    public const int DefaultMaxPendingEvents = 512;
     public const int MaxPacketHistoryEntries = 200;
     public const float MinEffectiveGridSpreadRadius = 0.55f;
     public const double MaxTargetDisplayHorizonMs = 500.0;
@@ -109,6 +110,9 @@ public sealed class LoomLiteEngine : IDisposable
 
     private readonly List<ActiveVoice> _voices = new(32);
     private readonly ConcurrentQueue<(LH_EventPacket Packet, EmsFrameParameters? Ems, double StartDelayMs, string? SourceKey, VoiceEnvelopeOverride? Envelope)> _pendingEvents = new();
+    private readonly int _maxPendingEvents;
+    private int _pendingEventCount;
+    private long _droppedPendingEventCount;
     private readonly List<IHardwareBridge> _bridges = new();
     private readonly ConcurrentDictionary<IHardwareBridge, ActuatorLatencyProfile> _bridgeLatencyProfiles = new();
     private readonly ConcurrentDictionary<IHardwareBridge, float> _bridgeMaxModulationHz = new();
@@ -221,17 +225,20 @@ public sealed class LoomLiteEngine : IDisposable
 
     public int CulledWaveCount { get; private set; }
     public int HvbapEvaluationCount { get; private set; }
+    public long DroppedPendingEventCount => Interlocked.Read(ref _droppedPendingEventCount);
 
     public LoomLiteEngine(
         AdaptiveLoomClock? clock = null,
         SafetyGuard? safety = null,
         LhfxAssetRegistry? assets = null,
-        Func<ulong>? monotonicClockNsProvider = null)
+        Func<ulong>? monotonicClockNsProvider = null,
+        int maxPendingEvents = DefaultMaxPendingEvents)
     {
         Clock = clock ?? new AdaptiveLoomClock();
         Safety = safety ?? new SafetyGuard();
         Assets = assets ?? new LhfxAssetRegistry();
         _monotonicClockNsProvider = monotonicClockNsProvider ?? DefaultMonotonicClockNs;
+        _maxPendingEvents = Math.Clamp(maxPendingEvents, 32, 8192);
     }
 
     private static ulong DefaultMonotonicClockNs()
@@ -461,7 +468,32 @@ public sealed class LoomLiteEngine : IDisposable
         }
         Clock.NotifyEvent(sanitized.bus_id, sanitized.energy);
         _pendingEvents.Enqueue((sanitized, emsOverride, safeDelay, normalizedKey, envelopeOverride));
+        Interlocked.Increment(ref _pendingEventCount);
+        while (Volatile.Read(ref _pendingEventCount) > _maxPendingEvents)
+        {
+            if (_pendingEvents.TryDequeue(out _))
+            {
+                DecrementPendingCount();
+                Interlocked.Increment(ref _droppedPendingEventCount);
+            }
+            else
+            {
+                break;
+            }
+        }
         RecordPacketHistory(in sanitized, emsOverride, safeDelay, normalizedKey);
+    }
+
+    private void DecrementPendingCount()
+    {
+        while (true)
+        {
+            int current = Volatile.Read(ref _pendingEventCount);
+            if (current <= 0)
+                return;
+            if (Interlocked.CompareExchange(ref _pendingEventCount, current - 1, current) == current)
+                return;
+        }
     }
 
     private static LH_EventPacket SanitizePacket(in LH_EventPacket raw)
@@ -696,6 +728,7 @@ public sealed class LoomLiteEngine : IDisposable
             var kept = new List<(LH_EventPacket Packet, EmsFrameParameters? Ems, double StartDelayMs, string? SourceKey, VoiceEnvelopeOverride? Envelope)>();
             while (_pendingEvents.TryDequeue(out var pending))
             {
+                DecrementPendingCount();
                 if (string.Equals(pending.SourceKey, target, StringComparison.OrdinalIgnoreCase))
                 {
                     removed++;
@@ -708,6 +741,7 @@ public sealed class LoomLiteEngine : IDisposable
             foreach (var item in kept)
             {
                 _pendingEvents.Enqueue(item);
+                Interlocked.Increment(ref _pendingEventCount);
             }
 
             for (int i = _voices.Count - 1; i >= 0; i--)
@@ -737,6 +771,7 @@ public sealed class LoomLiteEngine : IDisposable
             var kept = new List<(LH_EventPacket Packet, EmsFrameParameters? Ems, double StartDelayMs, string? SourceKey, VoiceEnvelopeOverride? Envelope)>();
             while (_pendingEvents.TryDequeue(out var pending))
             {
+                DecrementPendingCount();
                 if (pending.Packet.effect_hash == effectHash)
                 {
                     removed++;
@@ -749,6 +784,7 @@ public sealed class LoomLiteEngine : IDisposable
             foreach (var item in kept)
             {
                 _pendingEvents.Enqueue(item);
+                Interlocked.Increment(ref _pendingEventCount);
             }
 
             for (int i = _voices.Count - 1; i >= 0; i--)
@@ -775,6 +811,7 @@ public sealed class LoomLiteEngine : IDisposable
         {
             while (_pendingEvents.TryDequeue(out _))
             {
+                DecrementPendingCount();
                 removed++;
             }
             removed += _voices.Count;
@@ -858,7 +895,10 @@ public sealed class LoomLiteEngine : IDisposable
                 // Jeśli aktywny Emergency Kill-Switch, natychmiast anulujemy bieżące i zaplanowane głosy
                 if (Safety.IsKillSwitchActive)
                 {
-                    while (_pendingEvents.TryDequeue(out _)) { }
+                    while (_pendingEvents.TryDequeue(out _))
+                    {
+                        DecrementPendingCount();
+                    }
                     for (int i = 0; i < _voices.Count; i++)
                     {
                         ReleaseVoiceBuffers(_voices[i]);
@@ -867,9 +907,12 @@ public sealed class LoomLiteEngine : IDisposable
                 }
                 else
                 {
-                    // 1. Pobranie nowych zdarzeń do aktywnej puli głosów
-                    while (_pendingEvents.TryDequeue(out var item))
+                    // Drain up to _maxPendingEvents per tick so an ingress flood cannot starve _dspLock
+                    int drained = 0;
+                    while (drained < _maxPendingEvents && _pendingEvents.TryDequeue(out var item))
                     {
+                        DecrementPendingCount();
+                        drained++;
                         AddVoiceWithPolyphonyCap(item.Packet, item.Ems, item.StartDelayMs, item.SourceKey, item.Envelope);
                     }
                 }

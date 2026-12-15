@@ -41,6 +41,46 @@ public interface IBleScanner : IDisposable
 }
 
 /// <summary>
+/// Categorized failure reason for a BLE GATT characteristic write attempt.
+/// </summary>
+public enum BleWriteFailureReason : byte
+{
+    None = 0,
+    NotConnected = 1,
+    CharacteristicNotFound = 2,
+    Timeout = 3,
+    Cancelled = 4,
+    RejectedByStack = 5,
+    TransportException = 6
+}
+
+/// <summary>
+/// Detailed outcome of a BLE GATT write attempt.
+/// </summary>
+public readonly record struct BleWriteResult(
+    bool Success,
+    BleWriteFailureReason FailureReason = BleWriteFailureReason.None,
+    string? ErrorDetail = null)
+{
+    public static BleWriteResult Ok => new(true, BleWriteFailureReason.None, null);
+
+    public static BleWriteResult Fail(BleWriteFailureReason reason, string? detail = null)
+        => new(false, reason, detail);
+}
+
+/// <summary>
+/// Runtime TX diagnostics snapshot exposed by BLE hardware bridges.
+/// </summary>
+public readonly record struct BleTransportDiagnostics(
+    long TotalWrites,
+    long FailedWrites,
+    long TimeoutWrites,
+    double AverageWriteDurationMs,
+    BleWriteFailureReason LastFailureReason,
+    string? LastFailureDetail,
+    bool LastEmergencyStopDelivered);
+
+/// <summary>
 /// Platform-neutral BLE GATT client boundary separating TX state machines in <c>LibreHaptics.HAL</c>
 /// from native Linux BlueZ D-Bus and Windows WinRT transports.
 /// </summary>
@@ -64,6 +104,33 @@ public interface IBleGattTransport : IDisposable
         Guid characteristicUuid,
         ReadOnlyMemory<byte> payload,
         CancellationToken ct = default);
+
+    async Task<BleWriteResult> WriteWithoutResponseDetailedAsync(
+        Guid serviceUuid,
+        Guid characteristicUuid,
+        ReadOnlyMemory<byte> payload,
+        CancellationToken ct = default)
+    {
+        if (!IsConnected)
+            return BleWriteResult.Fail(BleWriteFailureReason.NotConnected);
+
+        if (!HasCharacteristic(serviceUuid, characteristicUuid))
+            return BleWriteResult.Fail(BleWriteFailureReason.CharacteristicNotFound);
+
+        try
+        {
+            bool ok = await WriteWithoutResponseAsync(serviceUuid, characteristicUuid, payload, ct).ConfigureAwait(false);
+            return ok ? BleWriteResult.Ok : BleWriteResult.Fail(BleWriteFailureReason.RejectedByStack);
+        }
+        catch (OperationCanceledException)
+        {
+            return BleWriteResult.Fail(BleWriteFailureReason.Cancelled);
+        }
+        catch (Exception ex)
+        {
+            return BleWriteResult.Fail(BleWriteFailureReason.TransportException, $"{ex.GetType().Name}: {ex.Message}");
+        }
+    }
 
     Task<byte[]?> ReadCharacteristicAsync(
         Guid serviceUuid,

@@ -434,15 +434,27 @@ public sealed class LoomForegroundService : Service
                 break;
 
             case LoomIpcContract.ActionTestTrueGearEms:
+                bool shouldBroadcastEmsStatus = false;
                 lock (RuntimeLock)
                 {
-                    if (_trueGearBleBridge != null && _host?.Engine?.Safety.IsKillSwitchActive != true)
+                    var engine = _host?.Engine;
+                    if (_trueGearBleBridge != null && engine != null && !engine.Safety.IsKillSwitchActive)
                     {
                         var cfg = LoadQuestConfig();
                         _trueGearBleBridge.VestIntensityPct = cfg.TrueGearVestIntensityPct;
                         _trueGearBleBridge.EmsIntensityPct = cfg.TrueGearEmsIntensityPct;
-                        _trueGearBleBridge.SendTestEmsBothArms();
+                        ushort endMs = (ushort)Math.Clamp(120 + (cfg.TrueGearEmsIntensityPct * 130) / 100, 120, 250);
+                        var requested = new EmsFrameParameters(cfg.EmsMaxCurrentMa, FrequencyHz: 80f, PulseWidthUs: 200f, Enabled: true);
+                        shouldBroadcastEmsStatus = true;
+                        if (engine.Safety.TryValidateManualEmsTest(ref requested, endMs))
+                        {
+                            _trueGearBleBridge.SendTestEmsBothArms(requested);
+                        }
                     }
+                }
+                if (shouldBroadcastEmsStatus)
+                {
+                    BroadcastStatusIfUiAttached();
                 }
                 break;
 

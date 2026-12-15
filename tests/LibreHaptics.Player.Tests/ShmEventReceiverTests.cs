@@ -394,6 +394,140 @@ public sealed class ShmEventReceiverTests : IDisposable
         Assert.Equal(udpVoices, shmEngine.ActiveVoiceCount);
     }
 
+    [Fact]
+    public void Start_OnUnix_Sets0600PermissionsByDefault_And_RejectsSymlink()
+    {
+        if (OperatingSystem.IsWindows())
+            return;
+
+        string shmPath = CreateTempShmPath("perms_0600.shm");
+        using var engine = new LoomLiteEngine();
+        using (var receiver = new ShmEventReceiver(engine, customShmFilePath: shmPath))
+        {
+            receiver.Start();
+            UnixFileMode mode = File.GetUnixFileMode(shmPath);
+            UnixFileMode expected = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            Assert.Equal(expected, mode);
+
+            string lockPath = shmPath + ".lock";
+            Assert.True(File.Exists(lockPath));
+            Assert.Equal(expected, File.GetUnixFileMode(lockPath));
+        }
+
+        string realTarget = CreateTempShmPath("real_target.shm");
+        File.WriteAllBytes(realTarget, new byte[64]);
+        string symlinkPath = CreateTempShmPath("symlink.shm");
+        File.CreateSymbolicLink(symlinkPath, realTarget);
+
+        using var symlinkReceiver = new ShmEventReceiver(engine, customShmFilePath: symlinkPath);
+        Assert.Throws<IOException>(() => symlinkReceiver.Start());
+    }
+
+    [Fact]
+    public void Start_SecondReceiverOnSameChannel_ThrowsWithoutZeroingActiveSegment()
+    {
+        string shmPath = CreateTempShmPath("exclusive_owner.shm");
+        using var engine1 = new LoomLiteEngine();
+        using var engine2 = new LoomLiteEngine();
+        using var first = new ShmEventReceiver(engine1, customShmFilePath: shmPath);
+        first.Start();
+
+        var packet = LH_EventPacket.CreateKinetic(new Vector3(0f, 0.2f, 1f), energy: 0.7f, decayMs: 100f);
+        WriteSinglePacketToBackingFile(shmPath, in packet);
+        Assert.True(SpinWait.SpinUntil(() => first.ReceivedPacketCount >= 1, 1500));
+
+        using var second = new ShmEventReceiver(engine2, customShmFilePath: shmPath);
+        Assert.Throws<InvalidOperationException>(() => second.Start());
+
+        // Active segment owned by the first receiver must remain intact and functional
+        Assert.True(first.IsReady);
+        Assert.True(File.Exists(shmPath));
+        WriteSinglePacketToBackingFile(shmPath, in packet);
+        Assert.True(SpinWait.SpinUntil(() => first.ReceivedPacketCount >= 2, 1500));
+    }
+
+    [Fact]
+    public async Task Stop_WhenSubscriberBlocksBeyondTimeout_DoesNotCrashAndCleansUpAfterUnblock()
+    {
+        string shmPath = CreateTempShmPath("deferred_cleanup.shm");
+        using var engine = new LoomLiteEngine();
+        using var receiver = new ShmEventReceiver(engine, customShmFilePath: shmPath, stopJoinTimeoutMs: 120);
+
+        using var subscriberEntered = new ManualResetEventSlim(false);
+        using var releaseSubscriber = new ManualResetEventSlim(false);
+        receiver.ActiveGameAnnounced += _ =>
+        {
+            subscriberEntered.Set();
+            releaseSubscriber.Wait(3000);
+        };
+
+        receiver.Start();
+        WriteRawPacket64ToBackingFile(shmPath, UdpEventReceiver.BuildSetActiveGameControlPacket("pc-CS2"));
+        Assert.True(subscriberEntered.Wait(2000));
+
+        // Stop() expires its 120 ms join timeout while PollLoop is still inside the blocked subscriber
+        Task stopTask = Task.Run(() => receiver.Stop());
+        await Task.Delay(250);
+        Assert.True(stopTask.IsCompleted);
+
+        // Unblock the subscriber; PollLoop should exit cleanly and run deferred cleanup without UAF
+        releaseSubscriber.Set();
+        Assert.True(SpinWait.SpinUntil(() => !File.Exists(shmPath), 2000));
+        Assert.False(File.Exists(shmPath + ".lock"));
+    }
+
+    [Fact]
+    public async Task LoomRuntimeHost_DisposeDuringActiveGameShmPacket_DoesNotDeadlock()
+    {
+        var appPaths = new TestTempAppPaths(Path.Combine(_tempDir, "host_deadlock_check"));
+        var caps = PlatformCapabilities.CreateDesktop(OperatingSystem.IsWindows(), appPaths.DefaultPacksDirectory);
+        using var host = new LoomRuntimeHost(appPaths, caps);
+        var cfg = PlayerConfigStore.CreateDefault(caps, appPaths.DefaultPacksDirectory);
+        cfg.EnableSharedMemoryIpc = true;
+        cfg.EnableBhapticsEmulator = false;
+        cfg.EnableTrueGearEmulator = false;
+        cfg.EnableOwoEmulator = false;
+        cfg.LocalUdpEventPort = 0;
+
+        host.Initialize(cfg);
+        Assert.True(host.IsShmReady);
+
+        byte[] setGame = UdpEventReceiver.BuildSetActiveGameControlPacket("pc-HalfLifeAlyx");
+        if (OperatingSystem.IsWindows())
+        {
+            using var mmf = MemoryMappedFile.OpenExisting(host.ShmChannelName, MemoryMappedFileRights.ReadWrite);
+            using var view = mmf.CreateViewAccessor(0, LH_IpcConstants.TotalMemorySize, MemoryMappedFileAccess.ReadWrite);
+            uint capacity = view.ReadUInt32(16);
+            for (uint i = 0; i < 8; i++)
+            {
+                view.WriteArray(LH_IpcConstants.RingOffset + ((int)(i % capacity) * LH_EventPacket.PacketSizeBytes), setGame, 0, setGame.Length);
+                Thread.MemoryBarrier();
+                view.Write(8, i + 1);
+                Thread.MemoryBarrier();
+            }
+        }
+        else
+        {
+            string posixPath = Path.Combine("/dev/shm", host.ShmChannelName.TrimStart('/'));
+            using var fs = new FileStream(posixPath, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite);
+            using var mmf = MemoryMappedFile.CreateFromFile(fs, null, LH_IpcConstants.TotalMemorySize, MemoryMappedFileAccess.ReadWrite, HandleInheritability.None, leaveOpen: false);
+            using var view = mmf.CreateViewAccessor(0, LH_IpcConstants.TotalMemorySize, MemoryMappedFileAccess.ReadWrite);
+            uint capacity = view.ReadUInt32(16);
+            for (uint i = 0; i < 8; i++)
+            {
+                view.WriteArray(LH_IpcConstants.RingOffset + ((int)(i % capacity) * LH_EventPacket.PacketSizeBytes), setGame, 0, setGame.Length);
+                Thread.MemoryBarrier();
+                view.Write(8, i + 1);
+                Thread.MemoryBarrier();
+            }
+        }
+
+        Task disposeTask = Task.Run(() => host.Dispose());
+        Task completed = await Task.WhenAny(disposeTask, Task.Delay(4000));
+        Assert.Same(disposeTask, completed);
+        await disposeTask;
+    }
+
     private static void WriteSinglePacketToBackingFile(string shmPath, in LH_EventPacket packet)
     {
         byte[] raw = new byte[LH_EventPacket.PacketSizeBytes];

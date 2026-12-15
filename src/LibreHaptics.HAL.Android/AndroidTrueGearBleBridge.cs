@@ -363,8 +363,13 @@ public sealed class AndroidTrueGearBleBridge : IHardwareBridge
 
     public void Shutdown()
     {
+        _ = ShutdownAndReturnPendingWriter();
+    }
+
+    private Task? ShutdownAndReturnPendingWriter()
+    {
         StopScan();
-        StopWriterLoop();
+        Task? pendingWriter = StopWriterLoop();
 
         lock (_gattLock)
         {
@@ -383,6 +388,7 @@ public sealed class AndroidTrueGearBleBridge : IHardwareBridge
             _gatt = null;
         }
         ConnectionStateChanged?.Invoke(false);
+        return pendingWriter;
     }
 
     public void SubmitFrame(ReadOnlySpan<float> actuatorGains, EmsFrameParameters? ems = null)
@@ -570,9 +576,15 @@ public sealed class AndroidTrueGearBleBridge : IHardwareBridge
     }
 
     public void SendTestEmsBothArms()
+        => SendTestEmsBothArms(new EmsFrameParameters(MaxCurrentMa: 50f, FrequencyHz: 80f, PulseWidthUs: 200f, Enabled: true));
+
+    /// <summary>
+    /// Transmits a SafetyGuard-validated manual arm EMS test pulse over BLE.
+    /// </summary>
+    public void SendTestEmsBothArms(EmsFrameParameters validatedEms)
     {
         if (!IsConnected || _rxCharacteristic == null) return;
-        if (EmsIntensityPct == 0)
+        if (!validatedEms.Enabled || validatedEms.MaxCurrentMa <= 0.1f || EmsIntensityPct == 0)
         {
             lock (_gattLock)
             {
@@ -582,11 +594,14 @@ public sealed class AndroidTrueGearBleBridge : IHardwareBridge
             return;
         }
 
-        // Modulacja zarówno natężenia prądu (CalculateEmsCurrent), jak i szerokości okna impulsu (120..250 ms) suwakiem EmsIntensityPct
-        ushort current = TrueGearBlePacketEncoder.CalculateEmsCurrent(strength0To100: 100, EmsIntensityPct, EmsBasePower);
+        float safetyScale = Math.Clamp(validatedEms.MaxCurrentMa / 80.0f, 0f, 1f);
+        byte strength = (byte)Math.Clamp((int)MathF.Round(safetyScale * 100f), 0, 100);
+        ushort current = TrueGearBlePacketEncoder.CalculateEmsCurrent(strength, EmsIntensityPct, EmsBasePower);
         ushort endMs = (ushort)Math.Clamp(120 + (EmsIntensityPct * 130) / 100, 120, 250);
-        byte[] frame = TrueGearBlePacketEncoder.EncodeArmEmsFrame(
-            current, leftArm: true, rightArm: true, TrueGearBleEmsType.FadeIn, 0, endMs, interval: 2, startPercent: 35);
+        byte[] frame = current == 0
+            ? TrueGearBlePacketEncoder.EncodeZeroEmsFrame()
+            : TrueGearBlePacketEncoder.EncodeArmEmsFrame(
+                current, leftArm: true, rightArm: true, TrueGearBleEmsType.FadeIn, 0, endMs, interval: 2, startPercent: 35);
 
         lock (_gattLock)
         {
@@ -1018,7 +1033,7 @@ public sealed class AndroidTrueGearBleBridge : IHardwareBridge
         }
     }
 
-    private void StopWriterLoop()
+    private Task? StopWriterLoop()
     {
         CancellationTokenSource? cts;
         Task? task;
@@ -1032,8 +1047,34 @@ public sealed class AndroidTrueGearBleBridge : IHardwareBridge
 
         try { cts?.Cancel(); } catch { }
         SignalWriter();
-        try { task?.Wait(250); } catch { }
-        try { cts?.Dispose(); } catch { }
+
+        bool exited = true;
+        if (task != null)
+        {
+            try { exited = task.Wait(400); }
+            catch { exited = task.IsCompleted; }
+        }
+
+        if (exited || task == null)
+        {
+            try { cts?.Dispose(); } catch { }
+            return null;
+        }
+
+        if (cts != null)
+        {
+            _ = task.ContinueWith(
+                static (_, state) =>
+                {
+                    try { ((CancellationTokenSource)state!).Dispose(); } catch { }
+                },
+                cts,
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        }
+
+        return task;
     }
 
     private void HandleGattDisconnected(BluetoothGatt? gatt)
@@ -1398,7 +1439,22 @@ public sealed class AndroidTrueGearBleBridge : IHardwareBridge
         if (_disposed) return;
         _disposed = true;
         EmergencyStop();
-        Shutdown();
-        _wakeSignal.Dispose();
+        Task? pendingWriter = ShutdownAndReturnPendingWriter();
+        if (pendingWriter == null || pendingWriter.IsCompleted)
+        {
+            _wakeSignal.Dispose();
+        }
+        else
+        {
+            _ = pendingWriter.ContinueWith(
+                static (_, state) =>
+                {
+                    try { ((SemaphoreSlim)state!).Dispose(); } catch { }
+                },
+                _wakeSignal,
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        }
     }
 }

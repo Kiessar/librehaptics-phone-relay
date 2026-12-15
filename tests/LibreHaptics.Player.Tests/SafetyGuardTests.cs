@@ -170,4 +170,43 @@ public sealed class SafetyGuardTests
         Assert.True(engine.Safety.IsWatchdogTimedOut);
         Assert.Equal(0f, mock.LastFrame.Gains.Max());
     }
+
+    [Fact]
+    public void ManualEmsTest_RespectsUserMaxCurrent_ChargeCap_KillSwitch_And_AntiTetanus()
+    {
+        var guard = new SafetyGuard { UserMaxCurrentMa = 25.0f };
+
+        // 1. Clamped to UserMaxCurrentMa (25 mA) and 25 uC software charge cap
+        var requested = new EmsFrameParameters(MaxCurrentMa: 80.0f, FrequencyHz: 80.0f, PulseWidthUs: 200.0f, Enabled: true);
+        Assert.True(guard.TryValidateManualEmsTest(ref requested, pulseDurationMs: 200.0));
+        Assert.True(requested.Enabled);
+        Assert.Equal(25.0f, requested.MaxCurrentMa, 2);
+
+        // 2. High pulse width exceeds 25 uC -> clamped to <= 25 uC
+        guard.UserMaxCurrentMa = 80.0f;
+        var highCharge = new EmsFrameParameters(MaxCurrentMa: 80.0f, FrequencyHz: 80.0f, PulseWidthUs: 400.0f, Enabled: true);
+        Assert.True(guard.TryValidateManualEmsTest(ref highCharge, pulseDurationMs: 200.0));
+        Assert.True(highCharge.MaxCurrentMa * highCharge.PulseWidthUs / 1000.0 <= 25.0001);
+
+        // 3. Repeated manual clicks accumulate continuous EMS duration and trigger Anti-Tetanus rest
+        for (int i = 0; i < 15; i++)
+        {
+            var pulse = new EmsFrameParameters(MaxCurrentMa: 30.0f, FrequencyHz: 80.0f, PulseWidthUs: 200.0f, Enabled: true);
+            guard.TryValidateManualEmsTest(ref pulse, pulseDurationMs: 250.0);
+            if (guard.IsAntiTetanusResting)
+                break;
+        }
+        Assert.True(guard.IsAntiTetanusResting);
+
+        var blockedDuringRest = new EmsFrameParameters(MaxCurrentMa: 30.0f, FrequencyHz: 80.0f, PulseWidthUs: 200.0f, Enabled: true);
+        Assert.False(guard.TryValidateManualEmsTest(ref blockedDuringRest, pulseDurationMs: 200.0));
+        Assert.False(blockedDuringRest.Enabled);
+
+        // 4. Kill-switch blocks manual EMS test until reset
+        guard.ResetKillSwitch();
+        guard.TriggerEmergencyKillSwitch();
+        var blockedByKillSwitch = new EmsFrameParameters(MaxCurrentMa: 30.0f, FrequencyHz: 80.0f, PulseWidthUs: 200.0f, Enabled: true);
+        Assert.False(guard.TryValidateManualEmsTest(ref blockedByKillSwitch, pulseDurationMs: 200.0));
+        Assert.False(blockedByKillSwitch.Enabled);
+    }
 }

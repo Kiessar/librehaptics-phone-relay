@@ -16,8 +16,10 @@ public readonly record struct SafetyStats(
     bool AntiTetanusResting);
 
 /// <summary>
-/// Strażnik Bezpieczeństwa (Zero-Trust) wymuszający normy medyczne EMS IEC 60601-2-10,
-/// silnik Anti-Tetanus, 100 ms Timeout Watchdog oraz natychmiastowy Emergency Kill-Switch.
+/// Software safety guard implementing output limits inspired by IEC 60601-2-10 charge
+/// thresholds (25 uC), an anti-tetanus duty-cycle guard, a 100 ms sustained-stream watchdog,
+/// and an emergency kill-switch. Software limits do not certify or replace hardware electrical
+/// safety or device calibration.
 /// </summary>
 public sealed class SafetyGuard
 {
@@ -182,6 +184,78 @@ public sealed class SafetyGuard
     }
 
     /// <summary>
+    /// Validates and clamps a manual EMS test pulse against Kill-Switch, Anti-Tetanus rest state,
+    /// user current ceiling, and the 25 uC software charge cap, accounting for its duration in the
+    /// continuous EMS activity timer.
+    /// </summary>
+    public bool TryValidateManualEmsTest(ref EmsFrameParameters ems, double pulseDurationMs = 200.0)
+    {
+        if (_killSwitchActive)
+        {
+            ems = EmsFrameParameters.Disabled;
+            return false;
+        }
+
+        double safeDurationMs = double.IsFinite(pulseDurationMs)
+            ? Math.Clamp(pulseDurationMs, 0.0, MaxContinuousEmsMs)
+            : 200.0;
+
+        lock (_lock)
+        {
+            if (_killSwitchActive || _forcedRestRemainingMs > 0.0)
+            {
+                ems = EmsFrameParameters.Disabled;
+                return false;
+            }
+
+            float safeMaxCurrent = float.IsFinite(_userMaxCurrentMa)
+                ? Math.Clamp(_userMaxCurrentMa, 0f, MaxSafeCurrentMa)
+                : 0f;
+            float pulseWidthUs = float.IsFinite(ems.PulseWidthUs)
+                ? Math.Clamp(ems.PulseWidthUs, MinPulseWidthUs, MaxPulseWidthUs)
+                : MinPulseWidthUs;
+            float freqHz = float.IsFinite(ems.FrequencyHz)
+                ? Math.Clamp(ems.FrequencyHz, MinEmsFreqHz, MaxEmsFreqHz)
+                : MinEmsFreqHz;
+            float currentMa = float.IsFinite(ems.MaxCurrentMa)
+                ? Math.Clamp(ems.MaxCurrentMa, 0f, safeMaxCurrent)
+                : 0f;
+
+            // Software charge limit inspired by 25 uC reference: Q = I[mA] * t[us] / 1000 <= 25.0 uC
+            double chargeUc = (double)currentMa * pulseWidthUs / 1000.0;
+            if (!double.IsFinite(chargeUc) || chargeUc > MaxChargeUc)
+            {
+                currentMa = pulseWidthUs > 0f
+                    ? (float)(MaxChargeUc * 1000.0 / pulseWidthUs)
+                    : 0f;
+                chargeUc = double.IsFinite(chargeUc) ? MaxChargeUc : 0.0;
+                _clampedPulseCount++;
+            }
+            if (double.IsFinite(chargeUc) && chargeUc > _peakChargeUc)
+                _peakChargeUc = chargeUc;
+
+            if (!ems.Enabled || currentMa <= 0.1f)
+            {
+                ems = EmsFrameParameters.Disabled;
+                return false;
+            }
+
+            _emsIdleGapMs = 0.0;
+            _continuousEmsActiveMs += safeDurationMs;
+            if (_continuousEmsActiveMs >= MaxContinuousEmsMs)
+            {
+                _continuousEmsActiveMs = 0.0;
+                _forcedRestRemainingMs = ForcedRelaxationMs;
+                _antiTetanusCutoffs++;
+                _blockEmsThisTick = true;
+            }
+
+            ems = new EmsFrameParameters(currentMa, freqHz, pulseWidthUs, Enabled: true);
+            return true;
+        }
+    }
+
+    /// <summary>
     /// Przetwarza bufor wyjściowy aktuatorów oraz opcjonalne parametry EMS przez wszystkie reguły bezpieczeństwa
     /// (pojedynczy mostek — łączy <see cref="AdvanceTick"/> i <see cref="ValidateAndClampFrame"/> atomowo).
     /// Zwraca <c>false</c>, jeśli wyjście zostało całkowicie zablokowane (Kill-Switch lub Watchdog).
@@ -286,7 +360,7 @@ public sealed class SafetyGuard
 
         float peakGain = ClampGainsAndFindPeak(actuatorGains);
 
-        // Walidacja EMS (IEC 60601-2-10 + stan Anti-Tetanus wyznaczony w AdvanceTick)
+        // Software EMS validation (25 uC charge cap + Anti-Tetanus state evaluated in AdvanceTick)
         if (ems is { Enabled: true } rawEms)
         {
             float safeMaxCurrent = float.IsFinite(_userMaxCurrentMa)
@@ -302,7 +376,7 @@ public sealed class SafetyGuard
                 ? Math.Clamp(rawEms.MaxCurrentMa, 0f, safeMaxCurrent)
                 : 0f;
 
-            // IEC 60601-2-10: Q = I * t <= 25.0 uC  (I[mA] * t[us] / 1000 <= 25.0)
+            // Software charge cap inspired by 25 uC threshold: Q = I * t <= 25.0 uC (I[mA] * t[us] / 1000 <= 25.0)
             double chargeUc = (double)currentMa * pulseWidthUs / 1000.0;
             if (!double.IsFinite(chargeUc) || chargeUc > MaxChargeUc)
             {

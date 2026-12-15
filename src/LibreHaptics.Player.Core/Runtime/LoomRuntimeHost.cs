@@ -56,6 +56,11 @@ public sealed record RuntimeHardwareStatusSnapshot
     public long ShmReceivedPackets { get; init; }
     public string TrackedGameProcessName { get; init; } = string.Empty;
     public string GlobalHotkeyStatus { get; init; } = string.Empty;
+    public long BleTotalWrites { get; init; }
+    public long BleFailedWrites { get; init; }
+    public long BleTimeoutWrites { get; init; }
+    public double BleAverageWriteMs { get; init; }
+    public string BleLastFailureSummary { get; init; } = string.Empty;
 }
 
 /// <summary>
@@ -129,6 +134,7 @@ public sealed class LoomRuntimeHost : IDisposable
     {
         ArgumentNullException.ThrowIfNull(cfg);
 
+        List<IDisposable>? toDispose = null;
         lock (_runtimeLock)
         {
             if (_engine != null || _disposed) return;
@@ -154,40 +160,54 @@ public sealed class LoomRuntimeHost : IDisposable
             _engine.PacketEnqueued += OnPacketEnqueuedInternal;
             _engine.PacketLogged += OnPacketLoggedInternal;
 
-            ApplyOwoBridgeLocked(cfg);
+            toDispose = new List<IDisposable>();
+            ApplyOwoBridgeLocked(cfg, toDispose);
             _engine.Start();
 
-            ApplyIngressServersLocked(cfg);
+            ApplyIngressServersLocked(cfg, toDispose);
         }
+
+        DisposeDetached(toDispose);
     }
 
     public void ReloadConfig(PlayerConfig cfg)
     {
         ArgumentNullException.ThrowIfNull(cfg);
 
+        List<IDisposable>? toDispose = null;
         lock (_runtimeLock)
         {
             if (_engine == null)
             {
-                Initialize(cfg);
-                return;
+                // Initialize acquires _runtimeLock itself, so release before calling or do inline
             }
-
-            _lastError = null;
-            _debugLogPacketsToDisk = cfg.DebugLogPacketsToDisk;
-            _engine.EnableEagerPacketLogging = _debugLogPacketsToDisk;
-            _engine.Safety.UserMaxCurrentMa = cfg.EmsMaxCurrentMa;
-            ApplyBusGains(_engine, cfg);
-            _engine.Clock.SetFrequencies(cfg.DspNormalFrequencyHz, cfg.DspCombatFrequencyHz);
-            _engine.Assets.LoadFromDisk(_activeGameId);
-            if (!string.IsNullOrWhiteSpace(cfg.ActivePackPath) && File.Exists(cfg.ActivePackPath))
+            else
             {
-                _engine.Assets.LoadPackFile(cfg.ActivePackPath);
-            }
+                _lastError = null;
+                _debugLogPacketsToDisk = cfg.DebugLogPacketsToDisk;
+                _engine.EnableEagerPacketLogging = _debugLogPacketsToDisk;
+                _engine.Safety.UserMaxCurrentMa = cfg.EmsMaxCurrentMa;
+                ApplyBusGains(_engine, cfg);
+                _engine.Clock.SetFrequencies(cfg.DspNormalFrequencyHz, cfg.DspCombatFrequencyHz);
+                _engine.Assets.LoadFromDisk(_activeGameId);
+                if (!string.IsNullOrWhiteSpace(cfg.ActivePackPath) && File.Exists(cfg.ActivePackPath))
+                {
+                    _engine.Assets.LoadPackFile(cfg.ActivePackPath);
+                }
 
-            ApplyOwoBridgeLocked(cfg);
-            ApplyIngressServersLocked(cfg);
+                toDispose = new List<IDisposable>();
+                ApplyOwoBridgeLocked(cfg, toDispose);
+                ApplyIngressServersLocked(cfg, toDispose);
+            }
         }
+
+        if (toDispose == null)
+        {
+            Initialize(cfg);
+            return;
+        }
+
+        DisposeDetached(toDispose);
     }
 
     public void RegisterBridge(IHardwareBridge bridge)
@@ -510,7 +530,13 @@ public sealed class LoomRuntimeHost : IDisposable
                 SafetyWatchdogCount = stats.WatchdogTimeouts,
                 SafetyAntiTetanusResting = stats.AntiTetanusResting,
                 TrackedGameProcessName = hardware.TrackedGameProcessName,
-                GlobalHotkeyStatus = hardware.GlobalHotkeyStatus
+                GlobalHotkeyStatus = hardware.GlobalHotkeyStatus,
+                BleTotalWrites = hardware.BleTotalWrites,
+                BleFailedWrites = hardware.BleFailedWrites,
+                BleTimeoutWrites = hardware.BleTimeoutWrites,
+                BleAverageWriteMs = hardware.BleAverageWriteMs,
+                BleLastFailureSummary = hardware.BleLastFailureSummary,
+                LoomQueueDroppedEvents = _engine?.DroppedPendingEventCount ?? 0
             };
         }
     }
@@ -592,7 +618,11 @@ public sealed class LoomRuntimeHost : IDisposable
                 100);
 
             bool anyBle = hardware.BleConnected || hardware.TactosyLeftConnected || hardware.TactosyRightConnected || hardware.TrueGearConnected;
-            float estLatencyMs = anyBle ? 18.0f : (_owoBridge?.IsConnected == true ? 6.0f : 0f);
+            float estLatencyMs = anyBle
+                ? (hardware.BleTotalWrites > 0 && hardware.BleAverageWriteMs > 0.0
+                    ? (float)Math.Clamp(hardware.BleAverageWriteMs, 0.5, 250.0)
+                    : 18.0f)
+                : (_owoBridge?.IsConnected == true ? 6.0f : 0f);
 
             var telemetry = new LH_DeviceTelemetry
             {
@@ -649,14 +679,46 @@ public sealed class LoomRuntimeHost : IDisposable
             HiBandGain: Math.Clamp(cfg.AudioToHapticsHiEqPct / 100f, 0f, 2.0f));
     }
 
-    private void ApplyOwoBridgeLocked(PlayerConfig cfg)
+    private void QueueActiveGameIdChange(string gameId)
+    {
+        if (_disposed || string.IsNullOrWhiteSpace(gameId))
+            return;
+
+        ThreadPool.QueueUserWorkItem(static state =>
+        {
+            var (host, id) = ((LoomRuntimeHost Host, string GameId))state!;
+            if (host._disposed)
+                return;
+
+            try
+            {
+                host.ApplyActiveGameId(id);
+            }
+            catch
+            {
+            }
+        }, (this, gameId));
+    }
+
+    private static void DisposeDetached(List<IDisposable>? items)
+    {
+        if (items == null || items.Count == 0)
+            return;
+
+        foreach (var item in items)
+        {
+            try { item.Dispose(); } catch { }
+        }
+    }
+
+    private void ApplyOwoBridgeLocked(PlayerConfig cfg, List<IDisposable> toDispose)
     {
         if (_engine == null) return;
 
         if (_owoBridge != null)
         {
             _engine.UnregisterBridge(_owoBridge);
-            _owoBridge.Dispose();
+            toDispose.Add(_owoBridge);
             _owoBridge = null;
         }
 
@@ -675,13 +737,16 @@ public sealed class LoomRuntimeHost : IDisposable
             catch (Exception ex)
             {
                 _lastError = $"OWO Bridge: {ex.Message}";
-                _owoBridge?.Dispose();
-                _owoBridge = null;
+                if (_owoBridge != null)
+                {
+                    toDispose.Add(_owoBridge);
+                    _owoBridge = null;
+                }
             }
         }
     }
 
-    private void ApplyIngressServersLocked(PlayerConfig cfg)
+    private void ApplyIngressServersLocked(PlayerConfig cfg, List<IDisposable> toDispose)
     {
         if (_engine == null) return;
         _emulatorWarnings.Clear();
@@ -689,49 +754,64 @@ public sealed class LoomRuntimeHost : IDisposable
         // 1. UDP ABI ingress
         if (_udpReceiver == null || _udpPort != cfg.LocalUdpEventPort)
         {
-            _udpReceiver?.Dispose();
-            _udpReceiver = null;
+            if (_udpReceiver != null)
+            {
+                toDispose.Add(_udpReceiver);
+                _udpReceiver = null;
+            }
             _udpPort = -1;
             try
             {
                 _udpReceiver = new UdpEventReceiver(_engine, cfg.LocalUdpEventPort);
-                _udpReceiver.ActiveGameAnnounced += id => ApplyActiveGameId(id);
+                _udpReceiver.ActiveGameAnnounced += QueueActiveGameIdChange;
                 _udpReceiver.Start();
                 _udpPort = cfg.LocalUdpEventPort;
             }
             catch (SocketException ex) when (ex.SocketErrorCode == SocketError.AddressAlreadyInUse)
             {
                 _emulatorWarnings.Add($"UDP ingress port {cfg.LocalUdpEventPort} is already in use.");
-                _udpReceiver?.Dispose();
-                _udpReceiver = null;
+                if (_udpReceiver != null)
+                {
+                    toDispose.Add(_udpReceiver);
+                    _udpReceiver = null;
+                }
             }
             catch (Exception ex)
             {
                 _lastError = $"UDP Ingress ({cfg.LocalUdpEventPort}): {ex.Message}";
-                _udpReceiver?.Dispose();
-                _udpReceiver = null;
+                if (_udpReceiver != null)
+                {
+                    toDispose.Add(_udpReceiver);
+                    _udpReceiver = null;
+                }
             }
         }
 
         // 1b. 128 KB Shared Memory ABI ingress (PC Desktop)
         if (!_capabilities.SupportsSharedMemoryIpc || !cfg.EnableSharedMemoryIpc)
         {
-            _shmReceiver?.Dispose();
-            _shmReceiver = null;
+            if (_shmReceiver != null)
+            {
+                toDispose.Add(_shmReceiver);
+                _shmReceiver = null;
+            }
         }
         else if (_shmReceiver == null)
         {
             try
             {
                 _shmReceiver = new ShmEventReceiver(_engine);
-                _shmReceiver.ActiveGameAnnounced += id => ApplyActiveGameId(id);
+                _shmReceiver.ActiveGameAnnounced += QueueActiveGameIdChange;
                 _shmReceiver.Start();
             }
             catch (Exception ex)
             {
                 _emulatorWarnings.Add($"Shared Memory IPC unavailable: {ex.Message}");
-                _shmReceiver?.Dispose();
-                _shmReceiver = null;
+                if (_shmReceiver != null)
+                {
+                    toDispose.Add(_shmReceiver);
+                    _shmReceiver = null;
+                }
             }
         }
 
@@ -739,14 +819,20 @@ public sealed class LoomRuntimeHost : IDisposable
         int wantBhaptics = cfg.EnableBhapticsEmulator ? 1 : 0;
         if (wantBhaptics == 0)
         {
-            _bhapticsServer?.Dispose();
-            _bhapticsServer = null;
+            if (_bhapticsServer != null)
+            {
+                toDispose.Add(_bhapticsServer);
+                _bhapticsServer = null;
+            }
             _bhapticsEnabledState = 0;
         }
         else if (_bhapticsServer == null || _bhapticsEnabledState != 1)
         {
-            _bhapticsServer?.Dispose();
-            _bhapticsServer = null;
+            if (_bhapticsServer != null)
+            {
+                toDispose.Add(_bhapticsServer);
+                _bhapticsServer = null;
+            }
             try
             {
                 _bhapticsServer = new VirtualBhapticsServer(_engine);
@@ -756,15 +842,21 @@ public sealed class LoomRuntimeHost : IDisposable
             catch (SocketException ex) when (ex.SocketErrorCode == SocketError.AddressAlreadyInUse)
             {
                 _emulatorWarnings.Add("bHaptics emulator port 15881 is busy (close official bHaptics Player?).");
-                _bhapticsServer?.Dispose();
-                _bhapticsServer = null;
+                if (_bhapticsServer != null)
+                {
+                    toDispose.Add(_bhapticsServer);
+                    _bhapticsServer = null;
+                }
                 _bhapticsEnabledState = -1;
             }
             catch (Exception ex)
             {
                 _emulatorWarnings.Add($"bHaptics emulator unavailable: {ex.Message}");
-                _bhapticsServer?.Dispose();
-                _bhapticsServer = null;
+                if (_bhapticsServer != null)
+                {
+                    toDispose.Add(_bhapticsServer);
+                    _bhapticsServer = null;
+                }
                 _bhapticsEnabledState = -1;
             }
         }
@@ -772,14 +864,20 @@ public sealed class LoomRuntimeHost : IDisposable
         // 3. OWO emulator
         if (!cfg.EnableOwoEmulator)
         {
-            _owoServer?.Dispose();
-            _owoServer = null;
+            if (_owoServer != null)
+            {
+                toDispose.Add(_owoServer);
+                _owoServer = null;
+            }
             _owoIngressPort = -1;
         }
         else if (_owoServer == null || _owoIngressPort != cfg.VirtualOwoListenPort)
         {
-            _owoServer?.Dispose();
-            _owoServer = null;
+            if (_owoServer != null)
+            {
+                toDispose.Add(_owoServer);
+                _owoServer = null;
+            }
             _owoIngressPort = -1;
             try
             {
@@ -790,22 +888,31 @@ public sealed class LoomRuntimeHost : IDisposable
             catch (SocketException ex) when (ex.SocketErrorCode == SocketError.AddressAlreadyInUse)
             {
                 _emulatorWarnings.Add($"OWO emulator port {cfg.VirtualOwoListenPort} is busy (close official OWO app?).");
-                _owoServer?.Dispose();
-                _owoServer = null;
+                if (_owoServer != null)
+                {
+                    toDispose.Add(_owoServer);
+                    _owoServer = null;
+                }
             }
             catch (Exception ex)
             {
                 _emulatorWarnings.Add($"OWO emulator unavailable: {ex.Message}");
-                _owoServer?.Dispose();
-                _owoServer = null;
+                if (_owoServer != null)
+                {
+                    toDispose.Add(_owoServer);
+                    _owoServer = null;
+                }
             }
         }
 
         // 4. TrueGear emulator
         if (!cfg.EnableTrueGearEmulator)
         {
-            _trueGearServer?.Dispose();
-            _trueGearServer = null;
+            if (_trueGearServer != null)
+            {
+                toDispose.Add(_trueGearServer);
+                _trueGearServer = null;
+            }
             _trueGearPort = -1;
         }
         else if (_trueGearServer != null && _trueGearPort == cfg.VirtualTrueGearListenPort)
@@ -814,8 +921,11 @@ public sealed class LoomRuntimeHost : IDisposable
         }
         else
         {
-            _trueGearServer?.Dispose();
-            _trueGearServer = null;
+            if (_trueGearServer != null)
+            {
+                toDispose.Add(_trueGearServer);
+                _trueGearServer = null;
+            }
             _trueGearPort = -1;
             try
             {
@@ -827,14 +937,20 @@ public sealed class LoomRuntimeHost : IDisposable
             catch (SocketException ex) when (ex.SocketErrorCode == SocketError.AddressAlreadyInUse)
             {
                 _emulatorWarnings.Add($"TrueGear emulator port {cfg.VirtualTrueGearListenPort} is busy (close official TrueGear app?).");
-                _trueGearServer?.Dispose();
-                _trueGearServer = null;
+                if (_trueGearServer != null)
+                {
+                    toDispose.Add(_trueGearServer);
+                    _trueGearServer = null;
+                }
             }
             catch (Exception ex)
             {
                 _emulatorWarnings.Add($"TrueGear emulator unavailable: {ex.Message}");
-                _trueGearServer?.Dispose();
-                _trueGearServer = null;
+                if (_trueGearServer != null)
+                {
+                    toDispose.Add(_trueGearServer);
+                    _trueGearServer = null;
+                }
             }
         }
     }
@@ -919,22 +1035,18 @@ public sealed class LoomRuntimeHost : IDisposable
         {
         }
 
+        var toDispose = new List<IDisposable>(7);
         lock (_runtimeLock)
         {
-            _shmReceiver?.Dispose();
-            _udpReceiver?.Dispose();
-            _bhapticsServer?.Dispose();
-            _owoServer?.Dispose();
-            _trueGearServer?.Dispose();
-            _owoBridge?.Dispose();
-            _engine?.Dispose();
-            _shmReceiver = null;
-            _udpReceiver = null;
-            _bhapticsServer = null;
-            _owoServer = null;
-            _trueGearServer = null;
-            _owoBridge = null;
-            _engine = null;
+            if (_shmReceiver != null) { toDispose.Add(_shmReceiver); _shmReceiver = null; }
+            if (_udpReceiver != null) { toDispose.Add(_udpReceiver); _udpReceiver = null; }
+            if (_bhapticsServer != null) { toDispose.Add(_bhapticsServer); _bhapticsServer = null; }
+            if (_owoServer != null) { toDispose.Add(_owoServer); _owoServer = null; }
+            if (_trueGearServer != null) { toDispose.Add(_trueGearServer); _trueGearServer = null; }
+            if (_owoBridge != null) { toDispose.Add(_owoBridge); _owoBridge = null; }
+            if (_engine != null) { toDispose.Add(_engine); _engine = null; }
         }
+
+        DisposeDetached(toDispose);
     }
 }

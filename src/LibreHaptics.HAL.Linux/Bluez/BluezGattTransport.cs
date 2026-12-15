@@ -183,21 +183,38 @@ public sealed class BluezGattTransport : IBleGattTransport
         Guid characteristicUuid,
         ReadOnlyMemory<byte> payload,
         CancellationToken ct = default)
+        => (await WriteWithoutResponseDetailedAsync(serviceUuid, characteristicUuid, payload, ct).ConfigureAwait(false)).Success;
+
+    public async Task<BleWriteResult> WriteWithoutResponseDetailedAsync(
+        Guid serviceUuid,
+        Guid characteristicUuid,
+        ReadOnlyMemory<byte> payload,
+        CancellationToken ct = default)
     {
-        if (!_connected || !_characteristicPaths.TryGetValue((serviceUuid, characteristicUuid), out string? charPath))
-            return false;
+        if (!_connected)
+            return BleWriteResult.Fail(BleWriteFailureReason.NotConnected);
+
+        if (!_characteristicPaths.TryGetValue((serviceUuid, characteristicUuid), out string? charPath))
+            return BleWriteResult.Fail(BleWriteFailureReason.CharacteristicNotFound);
 
         await _gattOpLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
             if (!_connected)
-                return false;
+                return BleWriteResult.Fail(BleWriteFailureReason.NotConnected);
 
-            return await _session.WriteCharacteristicCommandAsync(charPath, payload, ct).ConfigureAwait(false);
+            bool ok = await _session.WriteCharacteristicCommandAsync(charPath, payload, ct).ConfigureAwait(false);
+            return ok
+                ? BleWriteResult.Ok
+                : BleWriteResult.Fail(BleWriteFailureReason.RejectedByStack, "BlueZ WriteValue(command) failed.");
         }
-        catch
+        catch (OperationCanceledException)
         {
-            return false;
+            return BleWriteResult.Fail(BleWriteFailureReason.Cancelled);
+        }
+        catch (Exception ex)
+        {
+            return BleWriteResult.Fail(BleWriteFailureReason.TransportException, $"{ex.GetType().Name}: {ex.Message}");
         }
         finally
         {

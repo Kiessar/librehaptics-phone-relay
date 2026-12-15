@@ -477,10 +477,15 @@ public sealed class AndroidBhapticsBleBridge : IHardwareBridge
 
     public void Shutdown()
     {
+        _ = ShutdownAndReturnPendingWriter();
+    }
+
+    private Task? ShutdownAndReturnPendingWriter()
+    {
         _manualShutdown = true;
         ResetAutoReconnect();
         StopScan();
-        StopWriterLoop();
+        Task? pendingWriter = StopWriterLoop();
 
         lock (_gattLock)
         {
@@ -504,6 +509,7 @@ public sealed class AndroidBhapticsBleBridge : IHardwareBridge
             _gatt = null;
         }
         ConnectionStateChanged?.Invoke(false);
+        return pendingWriter;
     }
 
     private void ClearTxState()
@@ -1069,7 +1075,7 @@ public sealed class AndroidBhapticsBleBridge : IHardwareBridge
         return true;
     }
 
-    private void StopWriterLoop()
+    private Task? StopWriterLoop()
     {
         CancellationTokenSource? cts;
         Task? task;
@@ -1083,8 +1089,34 @@ public sealed class AndroidBhapticsBleBridge : IHardwareBridge
 
         try { cts?.Cancel(); } catch { }
         SignalWriter();
-        try { task?.Wait(250); } catch { }
-        try { cts?.Dispose(); } catch { }
+
+        bool exited = true;
+        if (task != null)
+        {
+            try { exited = task.Wait(400); }
+            catch { exited = task.IsCompleted; }
+        }
+
+        if (exited || task == null)
+        {
+            try { cts?.Dispose(); } catch { }
+            return null;
+        }
+
+        if (cts != null)
+        {
+            _ = task.ContinueWith(
+                static (_, state) =>
+                {
+                    try { ((CancellationTokenSource)state!).Dispose(); } catch { }
+                },
+                cts,
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        }
+
+        return task;
     }
 
     private static bool WriteGattPacketImmediate(BluetoothGatt gatt, BluetoothGattCharacteristic characteristic, byte[] payload)
@@ -1388,7 +1420,22 @@ public sealed class AndroidBhapticsBleBridge : IHardwareBridge
         if (_disposed) return;
         _disposed = true;
         EmergencyStop();
-        Shutdown();
-        _wakeSignal.Dispose();
+        Task? pendingWriter = ShutdownAndReturnPendingWriter();
+        if (pendingWriter == null || pendingWriter.IsCompleted)
+        {
+            _wakeSignal.Dispose();
+        }
+        else
+        {
+            _ = pendingWriter.ContinueWith(
+                static (_, state) =>
+                {
+                    try { ((SemaphoreSlim)state!).Dispose(); } catch { }
+                },
+                _wakeSignal,
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        }
     }
 }

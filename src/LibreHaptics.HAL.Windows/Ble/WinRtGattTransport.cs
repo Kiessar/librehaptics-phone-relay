@@ -195,15 +195,25 @@ public sealed class WinRtGattTransport : IBleGattTransport
         Guid characteristicUuid,
         ReadOnlyMemory<byte> payload,
         CancellationToken ct = default)
+        => (await WriteWithoutResponseDetailedAsync(serviceUuid, characteristicUuid, payload, ct).ConfigureAwait(false)).Success;
+
+    public async Task<BleWriteResult> WriteWithoutResponseDetailedAsync(
+        Guid serviceUuid,
+        Guid characteristicUuid,
+        ReadOnlyMemory<byte> payload,
+        CancellationToken ct = default)
     {
-        if (!_connected || !_characteristics.TryGetValue((serviceUuid, characteristicUuid), out GattCharacteristic? ch))
-            return false;
+        if (!_connected)
+            return BleWriteResult.Fail(BleWriteFailureReason.NotConnected);
+
+        if (!_characteristics.TryGetValue((serviceUuid, characteristicUuid), out GattCharacteristic? ch))
+            return BleWriteResult.Fail(BleWriteFailureReason.CharacteristicNotFound);
 
         await _gattOpLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
             if (!_connected)
-                return false;
+                return BleWriteResult.Fail(BleWriteFailureReason.NotConnected);
 
             GattWriteOption option = ch.CharacteristicProperties.HasFlag(GattCharacteristicProperties.WriteWithoutResponse)
                 ? GattWriteOption.WriteWithoutResponse
@@ -215,11 +225,21 @@ public sealed class WinRtGattTransport : IBleGattTransport
             GattWriteResult result = await ch.WriteValueWithResultAsync(buffer, option)
                 .AsTask(ct)
                 .ConfigureAwait(false);
-            return result.Status == GattCommunicationStatus.Success;
+            if (result.Status == GattCommunicationStatus.Success)
+                return BleWriteResult.Ok;
+
+            string detail = result.ProtocolError.HasValue
+                ? $"WinRT GATT write failed ({result.Status}, proto=0x{result.ProtocolError.Value:X2})"
+                : $"WinRT GATT write failed ({result.Status})";
+            return BleWriteResult.Fail(BleWriteFailureReason.RejectedByStack, detail);
         }
-        catch
+        catch (OperationCanceledException)
         {
-            return false;
+            return BleWriteResult.Fail(BleWriteFailureReason.Cancelled);
+        }
+        catch (Exception ex)
+        {
+            return BleWriteResult.Fail(BleWriteFailureReason.TransportException, $"{ex.GetType().Name}: {ex.Message}");
         }
         finally
         {

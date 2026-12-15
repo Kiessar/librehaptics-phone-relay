@@ -11,7 +11,7 @@ namespace LibreHaptics.Player.Desktop.Services;
 /// </summary>
 public sealed class DesktopPlatformHost : IPlatformHost
 {
-    public const string CurrentAppVersion = "0.5.5";
+    public const string CurrentAppVersion = "0.5.6";
 
     private readonly Func<Window?> _windowProvider;
 

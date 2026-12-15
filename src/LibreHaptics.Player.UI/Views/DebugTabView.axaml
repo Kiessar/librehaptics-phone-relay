@@ -25,6 +25,8 @@
               <TextBlock Text="{Binding ShmStatusText}"
                          IsVisible="{Binding ShowSharedMemoryStatus}"
                          FontSize="11" FontFamily="monospace" Foreground="{StaticResource LhAccent}" />
+              <TextBlock Text="{Binding BleDiagnosticsText}"
+                         FontSize="11" FontFamily="monospace" Foreground="{StaticResource LhTextSecondary}" TextWrapping="Wrap" />
               <TextBlock Text="{Binding TrackedGameProcessText}"
                          IsVisible="{Binding IsDesktopPlatform}"
                          FontSize="11" FontFamily="monospace" Foreground="{StaticResource LhTextMuted}" />
@@ -37,7 +39,7 @@
               <TextBlock Text="SAFETY &amp; CONTROLS" Classes="section" />
               <TextBlock Text="{Binding SafetySummaryText}"
                          FontSize="11" FontFamily="monospace" Foreground="{StaticResource LhTextSecondary}" TextWrapping="Wrap" />
-              <TextBlock Text="{Binding PeakChargeUc, StringFormat='Peak EMS Q: {0:F2} / 25.0 µC'}"
+              <TextBlock Text="{Binding PeakChargeUc, StringFormat='Peak EMS Q (est.): {0:F2} / 25.0 µC'}"
                          FontSize="11" FontFamily="monospace" Foreground="{StaticResource LhAccent}" />
               <TextBlock Text="{Binding GlobalHotkeyStatusText, StringFormat='Kill-Switch: {0}'}"
                          IsVisible="{Binding IsDesktopPlatform}"

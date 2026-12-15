@@ -117,6 +117,12 @@ public sealed class LoomServiceStatusDto
     public bool SafetyAntiTetanusResting { get; set; }
     public string TrackedGameProcessName { get; set; } = string.Empty;
     public string GlobalHotkeyStatus { get; set; } = string.Empty;
+    public long BleTotalWrites { get; set; }
+    public long BleFailedWrites { get; set; }
+    public long BleTimeoutWrites { get; set; }
+    public double BleAverageWriteMs { get; set; }
+    public string BleLastFailureSummary { get; set; } = string.Empty;
+    public long LoomQueueDroppedEvents { get; set; }
 
     public string ToJson() => JsonSerializer.Serialize(this);
     public static LoomServiceStatusDto? FromJson(string? json) =>

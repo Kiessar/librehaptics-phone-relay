@@ -15,7 +15,7 @@ public sealed record TrueGearBridgeOptions
     public double EmsColdWakeThresholdMs { get; init; } = 1500.0;
     public double MinEmsRetriggerMs { get; init; } = 95.0;
     public int EmergencyGapMs { get; init; } = 20;
-    public int DisposeEmergencyWaitMs { get; init; } = 85;
+    public int DisposeEmergencyWaitMs { get; init; } = 220;
     public double WriteTimeoutMs { get; init; } = 120.0;
     public int[] ReconnectDelaysMs { get; init; } = [3_000, 6_000, 12_000];
 }
@@ -56,6 +56,7 @@ public sealed class TrueGearBleBridge : IHardwareBridge
 
     private readonly object _lifecycleLock = new();
     private readonly object _txLock = new();
+    private readonly object _diagLock = new();
     private readonly SemaphoreSlim _wakeSignal = new(0, 1);
     private readonly ManualResetEventSlim _emergencyCompletedEvent = new(true);
 
@@ -106,10 +107,18 @@ public sealed class TrueGearBleBridge : IHardwareBridge
     private volatile bool _isConnecting;
     private volatile bool _pendingEmergencyStop;
     private volatile bool _manualShutdown;
+    private volatile bool _lastEmergencyStopDelivered;
     private int _vestIntensityPct = 80;
     private int _emsIntensityPct = 30;
-    private int _reconnectAttempts;
     private long _lastScanRequestTicks;
+    private long _totalWrites;
+    private long _failedWrites;
+    private long _timeoutWrites;
+    private int _consecutiveWriteFailures;
+    private long _lastWriteErrorReportTickMs;
+    private double _avgWriteDurationMs;
+    private BleWriteFailureReason _lastFailureReason;
+    private string? _lastFailureDetail;
     private bool _disposed;
 
     public string BridgeId => "lh.bridge.truegear.ble";
@@ -129,6 +138,22 @@ public sealed class TrueGearBleBridge : IHardwareBridge
     public byte EmsBasePower { get; set; } = 2;
     public bool SendWakeBeforeEms { get; set; }
     public string? LastError { get; private set; }
+    public bool LastEmergencyStopDelivered => _lastEmergencyStopDelivered;
+
+    public BleTransportDiagnostics GetDiagnostics()
+    {
+        lock (_diagLock)
+        {
+            return new BleTransportDiagnostics(
+                _totalWrites,
+                _failedWrites,
+                _timeoutWrites,
+                _avgWriteDurationMs,
+                _lastFailureReason,
+                _lastFailureDetail,
+                _lastEmergencyStopDelivered);
+        }
+    }
 
     public byte VestIntensityPct
     {
@@ -295,25 +320,40 @@ public sealed class TrueGearBleBridge : IHardwareBridge
 
     public Task StopScanAsync() => _scanner.StopScanAsync();
 
-    public async Task<bool> ConnectAsync(string address, CancellationToken ct = default)
+    public Task<bool> ConnectAsync(string address, CancellationToken ct = default)
+    {
+        if (_disposed || string.IsNullOrWhiteSpace(address))
+            return Task.FromResult(false);
+
+        CancelReconnectLoop();
+        return ConnectInternalAsync(address, isReconnectAttempt: false, ct);
+    }
+
+    private async Task<bool> ConnectInternalAsync(string address, bool isReconnectAttempt, CancellationToken ct)
     {
         if (_disposed || string.IsNullOrWhiteSpace(address))
             return false;
 
         string normalized = address.Trim();
         TargetDeviceAddress = normalized;
-        _manualShutdown = false;
-        CancelReconnectLoop();
+        if (!isReconnectAttempt)
+        {
+            _manualShutdown = false;
+        }
+        else if (_manualShutdown)
+        {
+            return false;
+        }
+
         EnsureWriterLoopStarted();
 
         CancellationTokenSource linkedCts;
         lock (_lifecycleLock)
         {
-            if (_disposed)
+            if (_disposed || (isReconnectAttempt && _manualShutdown))
                 return false;
 
-            _connectCts?.Cancel();
-            _connectCts?.Dispose();
+            try { _connectCts?.Cancel(); } catch { }
             _connectCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             linkedCts = _connectCts;
             _isConnecting = true;
@@ -348,7 +388,6 @@ public sealed class TrueGearBleBridge : IHardwareBridge
                     .ConfigureAwait(false);
             }
 
-            _reconnectAttempts = 0;
             _isConnecting = false;
             _isConnected = true;
             ConnectionStateChanged?.Invoke(true);
@@ -365,6 +404,15 @@ public sealed class TrueGearBleBridge : IHardwareBridge
             _isConnecting = false;
             ReportError($"TrueGear BLE connection to {normalized} failed: {ex.Message}");
             return false;
+        }
+        finally
+        {
+            lock (_lifecycleLock)
+            {
+                if (ReferenceEquals(_connectCts, linkedCts))
+                    _connectCts = null;
+            }
+            linkedCts.Dispose();
         }
     }
 
@@ -538,29 +586,39 @@ public sealed class TrueGearBleBridge : IHardwareBridge
     }
 
     public void SendTestEmsBothArms()
+        => SendTestEmsBothArms(new EmsFrameParameters(MaxCurrentMa: 50f, FrequencyHz: 80f, PulseWidthUs: 200f, Enabled: true));
+
+    /// <summary>
+    /// Enqueues a SafetyGuard-validated manual arm EMS test pulse over the serialized BLE writer.
+    /// </summary>
+    public void SendTestEmsBothArms(EmsFrameParameters validatedEms)
     {
         if (!IsConnected || _disposed)
             return;
 
         byte emsPct = EmsIntensityPct;
         byte[] frame;
-        if (emsPct == 0)
+        if (!validatedEms.Enabled || validatedEms.MaxCurrentMa <= 0.1f || emsPct == 0)
         {
             frame = TrueGearBlePacketEncoder.EncodeZeroEmsFrame();
         }
         else
         {
-            ushort current = TrueGearBlePacketEncoder.CalculateEmsCurrent(strength0To100: 100, emsPct, EmsBasePower);
+            float safetyScale = Math.Clamp(validatedEms.MaxCurrentMa / 80.0f, 0f, 1f);
+            byte strength = (byte)Math.Clamp((int)MathF.Round(safetyScale * 100f), 0, 100);
+            ushort current = TrueGearBlePacketEncoder.CalculateEmsCurrent(strength, emsPct, EmsBasePower);
             ushort endMs = (ushort)Math.Clamp(120 + (emsPct * 130) / 100, 120, 250);
-            frame = TrueGearBlePacketEncoder.EncodeArmEmsFrame(
-                current,
-                leftArm: true,
-                rightArm: true,
-                TrueGearBleEmsType.FadeIn,
-                startMs: 0,
-                endMs: endMs,
-                interval: 2,
-                startPercent: 35);
+            frame = current == 0
+                ? TrueGearBlePacketEncoder.EncodeZeroEmsFrame()
+                : TrueGearBlePacketEncoder.EncodeArmEmsFrame(
+                    current,
+                    leftArm: true,
+                    rightArm: true,
+                    TrueGearBleEmsType.FadeIn,
+                    startMs: 0,
+                    endMs: endMs,
+                    interval: 2,
+                    startPercent: 35);
         }
 
         lock (_txLock)
@@ -599,17 +657,24 @@ public sealed class TrueGearBleBridge : IHardwareBridge
 
         if (_transport.IsConnected)
         {
-            _emergencyCompletedEvent.Reset();
+            _lastEmergencyStopDelivered = false;
+            try { _emergencyCompletedEvent.Reset(); } catch (ObjectDisposedException) { }
             _pendingEmergencyStop = true;
             SignalWriter();
         }
         else
         {
-            _emergencyCompletedEvent.Set();
+            _lastEmergencyStopDelivered = false;
+            try { _emergencyCompletedEvent.Set(); } catch (ObjectDisposedException) { }
         }
     }
 
     public void Shutdown()
+    {
+        _ = ShutdownAndReturnPendingWriter();
+    }
+
+    private Task? ShutdownAndReturnPendingWriter()
     {
         _manualShutdown = true;
         CancelReconnectLoop();
@@ -629,7 +694,7 @@ public sealed class TrueGearBleBridge : IHardwareBridge
 
         _isConnected = false;
         _isConnecting = false;
-        StopWriterLoop();
+        Task? pendingWriter = StopWriterLoop();
 
         try
         {
@@ -646,6 +711,7 @@ public sealed class TrueGearBleBridge : IHardwareBridge
         LeftArmBatteryPct = 0;
         RightArmEmsConnected = false;
         RightArmBatteryPct = 0;
+        return pendingWriter;
     }
 
     private void EnsureWriterLoopStarted()
@@ -661,7 +727,7 @@ public sealed class TrueGearBleBridge : IHardwareBridge
         }
     }
 
-    private void StopWriterLoop()
+    private Task? StopWriterLoop()
     {
         CancellationTokenSource? cts;
         Task? writerTask;
@@ -680,12 +746,39 @@ public sealed class TrueGearBleBridge : IHardwareBridge
             SignalWriter();
         }
 
+        bool exited = true;
         if (writerTask != null)
         {
-            try { writerTask.Wait(350); } catch { }
+            try
+            {
+                exited = writerTask.Wait(500);
+            }
+            catch
+            {
+                exited = writerTask.IsCompleted;
+            }
         }
 
-        cts?.Dispose();
+        if (exited || writerTask == null)
+        {
+            try { cts?.Dispose(); } catch { }
+            return null;
+        }
+
+        if (cts != null)
+        {
+            _ = writerTask.ContinueWith(
+                static (_, state) =>
+                {
+                    try { ((CancellationTokenSource)state!).Dispose(); } catch { }
+                },
+                cts,
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        }
+
+        return writerTask;
     }
 
     private async Task WriterLoopAsync(CancellationToken ct)
@@ -701,8 +794,9 @@ public sealed class TrueGearBleBridge : IHardwareBridge
                 {
                     if (!readyToTx)
                     {
+                        _lastEmergencyStopDelivered = false;
                         _pendingEmergencyStop = false;
-                        _emergencyCompletedEvent.Set();
+                        try { _emergencyCompletedEvent.Set(); } catch (ObjectDisposedException) { }
                     }
                     else
                     {
@@ -719,11 +813,12 @@ public sealed class TrueGearBleBridge : IHardwareBridge
 
                             if (_transport.IsConnected)
                             {
-                                _ = await WritePayloadWithTimeoutAsync(zeroEms, CancellationToken.None).ConfigureAwait(false);
+                                emsSent = await WritePayloadWithTimeoutAsync(zeroEms, CancellationToken.None).ConfigureAwait(false);
                                 _lastSendTicks = Stopwatch.GetTimestamp();
                             }
                         }
 
+                        bool vibroSent = false;
                         if (_transport.IsConnected)
                         {
                             try { await Task.Delay(Math.Max(1, _options.EmergencyGapMs), ct).ConfigureAwait(false); }
@@ -731,14 +826,15 @@ public sealed class TrueGearBleBridge : IHardwareBridge
 
                             if (_transport.IsConnected)
                             {
-                                _ = await WritePayloadWithTimeoutAsync(zeroVibro, CancellationToken.None).ConfigureAwait(false);
+                                vibroSent = await WritePayloadWithTimeoutAsync(zeroVibro, CancellationToken.None).ConfigureAwait(false);
                                 _lastSendTicks = Stopwatch.GetTimestamp();
                             }
                         }
 
                         LastSentVibroIntensity = 0;
+                        _lastEmergencyStopDelivered = emsSent && vibroSent;
                         _pendingEmergencyStop = false;
-                        _emergencyCompletedEvent.Set();
+                        try { _emergencyCompletedEvent.Set(); } catch (ObjectDisposedException) { }
                         continue;
                     }
                 }
@@ -1140,21 +1236,99 @@ public sealed class TrueGearBleBridge : IHardwareBridge
 
     private async Task<bool> WritePayloadWithTimeoutAsync(byte[] payload, CancellationToken ct)
     {
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter((int)Math.Ceiling(Math.Max(20.0, _options.WriteTimeoutMs)));
+        long startTicks = Stopwatch.GetTimestamp();
+
         try
         {
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeoutCts.CancelAfter((int)Math.Ceiling(Math.Max(20.0, _options.WriteTimeoutMs)));
-            return await _transport
-                .WriteWithoutResponseAsync(
+            BleWriteResult result = await _transport
+                .WriteWithoutResponseDetailedAsync(
                     TrueGearBlePacketEncoder.ServiceUuid,
                     TrueGearBlePacketEncoder.RxCharacteristicUuid,
                     payload.AsMemory(),
                     timeoutCts.Token)
                 .ConfigureAwait(false);
+            double elapsedMs = Math.Max(0.0, (Stopwatch.GetTimestamp() - startTicks) * 1000.0 / Stopwatch.Frequency);
+
+            if (!result.Success &&
+                result.FailureReason == BleWriteFailureReason.Cancelled &&
+                !ct.IsCancellationRequested &&
+                timeoutCts.IsCancellationRequested)
+            {
+                result = BleWriteResult.Fail(
+                    BleWriteFailureReason.Timeout,
+                    $"BLE write timed out after {_options.WriteTimeoutMs:F0} ms.");
+            }
+
+            RecordWriteDiagnostics(in result, elapsedMs);
+            return result.Success;
         }
-        catch
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested && timeoutCts.IsCancellationRequested)
         {
+            double elapsedMs = Math.Max(0.0, (Stopwatch.GetTimestamp() - startTicks) * 1000.0 / Stopwatch.Frequency);
+            RecordWriteDiagnostics(
+                BleWriteResult.Fail(BleWriteFailureReason.Timeout, $"BLE write timed out after {_options.WriteTimeoutMs:F0} ms."),
+                elapsedMs);
             return false;
+        }
+        catch (OperationCanceledException)
+        {
+            double elapsedMs = Math.Max(0.0, (Stopwatch.GetTimestamp() - startTicks) * 1000.0 / Stopwatch.Frequency);
+            RecordWriteDiagnostics(BleWriteResult.Fail(BleWriteFailureReason.Cancelled), elapsedMs);
+            return false;
+        }
+        catch (Exception ex)
+        {
+            double elapsedMs = Math.Max(0.0, (Stopwatch.GetTimestamp() - startTicks) * 1000.0 / Stopwatch.Frequency);
+            RecordWriteDiagnostics(
+                BleWriteResult.Fail(BleWriteFailureReason.TransportException, $"{ex.GetType().Name}: {ex.Message}"),
+                elapsedMs);
+            return false;
+        }
+    }
+
+    private void RecordWriteDiagnostics(in BleWriteResult result, double elapsedMs)
+    {
+        string? rateLimitedError = null;
+        lock (_diagLock)
+        {
+            _totalWrites++;
+            _avgWriteDurationMs = _totalWrites == 1
+                ? elapsedMs
+                : (_avgWriteDurationMs * 0.8) + (elapsedMs * 0.2);
+
+            if (result.Success)
+            {
+                _consecutiveWriteFailures = 0;
+            }
+            else
+            {
+                _failedWrites++;
+                if (result.FailureReason == BleWriteFailureReason.Timeout)
+                    _timeoutWrites++;
+
+                _lastFailureReason = result.FailureReason;
+                _lastFailureDetail = result.ErrorDetail;
+
+                if (result.FailureReason != BleWriteFailureReason.Cancelled)
+                {
+                    _consecutiveWriteFailures++;
+                    long nowMs = Environment.TickCount64;
+                    if (_consecutiveWriteFailures >= 5 && nowMs - _lastWriteErrorReportTickMs >= 5000)
+                    {
+                        _lastWriteErrorReportTickMs = nowMs;
+                        rateLimitedError = string.IsNullOrWhiteSpace(result.ErrorDetail)
+                            ? $"TrueGear BLE write failing ({result.FailureReason})."
+                            : $"TrueGear BLE write failing ({result.FailureReason}): {result.ErrorDetail}";
+                    }
+                }
+            }
+        }
+
+        if (rateLimitedError != null)
+        {
+            ReportError(rateLimitedError);
         }
     }
 
@@ -1167,7 +1341,7 @@ public sealed class TrueGearBleBridge : IHardwareBridge
         _isConnected = false;
         _isConnecting = false;
         _pendingEmergencyStop = false;
-        _emergencyCompletedEvent.Set();
+        try { _emergencyCompletedEvent.Set(); } catch (ObjectDisposedException) { }
         HasBatteryReading = false;
         BatteryLevelPct = 0;
         LastSentVibroIntensity = 0;
@@ -1210,34 +1384,46 @@ public sealed class TrueGearBleBridge : IHardwareBridge
     private void ScheduleReconnect()
     {
         int[] delays = _options.ReconnectDelaysMs;
-        if (delays == null || delays.Length == 0)
+        if (delays == null || delays.Length == 0 || _manualShutdown || _disposed)
             return;
 
-        int attemptIndex = Interlocked.Increment(ref _reconnectAttempts) - 1;
-        if (attemptIndex < 0 || attemptIndex >= delays.Length)
-            return;
-
-        int delayMs = Math.Max(1, delays[attemptIndex]);
-        string? target = TargetDeviceAddress;
-        if (string.IsNullOrWhiteSpace(target))
+        string? initialTarget = TargetDeviceAddress;
+        if (string.IsNullOrWhiteSpace(initialTarget))
             return;
 
         CancelReconnectLoop();
         var cts = new CancellationTokenSource();
-        _reconnectCts = cts;
+        var oldCts = Interlocked.Exchange(ref _reconnectCts, cts);
+        try { oldCts?.Cancel(); } catch { }
+
+        CancellationToken token = cts.Token;
 
         _ = Task.Run(async () =>
         {
             try
             {
-                await Task.Delay(delayMs, cts.Token).ConfigureAwait(false);
-                if (!_manualShutdown && !_disposed && !IsConnected)
+                for (int i = 0; i < delays.Length; i++)
                 {
-                    await ConnectAsync(target, cts.Token).ConfigureAwait(false);
+                    await Task.Delay(Math.Max(1, delays[i]), token).ConfigureAwait(false);
+                    if (_manualShutdown || _disposed || IsConnected || token.IsCancellationRequested)
+                        return;
+
+                    string? target = TargetDeviceAddress;
+                    if (string.IsNullOrWhiteSpace(target))
+                        return;
+
+                    bool ok = await ConnectInternalAsync(target, isReconnectAttempt: true, token).ConfigureAwait(false);
+                    if (ok)
+                        return;
                 }
             }
             catch (OperationCanceledException)
             {
+            }
+            finally
+            {
+                Interlocked.CompareExchange(ref _reconnectCts, null, cts);
+                try { cts.Dispose(); } catch { }
             }
         });
     }
@@ -1248,17 +1434,20 @@ public sealed class TrueGearBleBridge : IHardwareBridge
         if (cts != null)
         {
             try { cts.Cancel(); } catch { }
-            cts.Dispose();
         }
     }
 
     private void CancelConnectAttempt()
     {
-        var cts = Interlocked.Exchange(ref _connectCts, null);
+        CancellationTokenSource? cts;
+        lock (_lifecycleLock)
+        {
+            cts = _connectCts;
+        }
+
         if (cts != null)
         {
             try { cts.Cancel(); } catch { }
-            cts.Dispose();
         }
     }
 
@@ -1319,7 +1508,7 @@ public sealed class TrueGearBleBridge : IHardwareBridge
             return;
         _disposed = true;
 
-        Shutdown();
+        Task? pendingWriter = ShutdownAndReturnPendingWriter();
 
         _transport.ConnectionStateChanged -= OnTransportConnectionStateChanged;
         _transport.CharacteristicNotificationReceived -= OnCharacteristicNotification;
@@ -1332,7 +1521,24 @@ public sealed class TrueGearBleBridge : IHardwareBridge
         if (_ownsScanner)
             _scanner.Dispose();
 
-        _wakeSignal.Dispose();
-        _emergencyCompletedEvent.Dispose();
+        if (pendingWriter == null || pendingWriter.IsCompleted)
+        {
+            _wakeSignal.Dispose();
+            _emergencyCompletedEvent.Dispose();
+        }
+        else
+        {
+            _ = pendingWriter.ContinueWith(
+                static (_, state) =>
+                {
+                    var (wake, completed) = ((SemaphoreSlim, ManualResetEventSlim))state!;
+                    try { wake.Dispose(); } catch { }
+                    try { completed.Dispose(); } catch { }
+                },
+                (_wakeSignal, _emergencyCompletedEvent),
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        }
     }
 }

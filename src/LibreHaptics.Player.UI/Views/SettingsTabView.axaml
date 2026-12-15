@@ -171,13 +171,16 @@
           <!-- EMS Safety -->
           <Border Classes="card">
             <StackPanel Spacing="8">
-              <TextBlock Text="EMS SAFETY (IEC 60601-2-10)" Classes="section" />
+              <TextBlock Text="EMS SAFETY LIMITS (SOFTWARE)" Classes="section" />
               <Grid ColumnDefinitions="*,Auto">
                 <TextBlock Grid.Column="0" Text="Max EMS current (limit 80 mA)" FontSize="12" Foreground="{StaticResource LhTextSecondary}" />
                 <TextBlock Grid.Column="1" Text="{Binding EmsMaxCurrentMa, StringFormat='{}{0:F0} mA'}" FontSize="12" FontFamily="monospace" FontWeight="SemiBold" Foreground="{StaticResource LhAccent}" />
               </Grid>
               <Slider Minimum="0" Maximum="80" Value="{Binding EmsMaxCurrentMa}" />
-              <TextBlock Text="{Binding PeakChargeUc, StringFormat='Peak charge: {0:F2} / 25.0 µC'}" Classes="muted" FontFamily="monospace" />
+              <TextBlock Text="{Binding PeakChargeUc, StringFormat='Peak charge (est.): {0:F2} / 25.0 µC'}" Classes="muted" FontFamily="monospace" />
+              <TextBlock Text="Software limits only; follow your hardware manufacturer's safety guidelines."
+                         Classes="muted"
+                         TextWrapping="Wrap" />
             </StackPanel>
           </Border>
 

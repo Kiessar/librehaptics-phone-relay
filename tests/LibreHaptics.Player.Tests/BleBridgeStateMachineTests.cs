@@ -266,6 +266,168 @@ public sealed class BleBridgeStateMachineTests
         Assert.Equal((byte)0, estopWrites[1].Payload[9]);
     }
 
+    [Fact]
+    public async Task BhapticsBridge_Reconnect_DoesNotCancelOwnToken_And_RetriesAcrossBackoffDelays()
+    {
+        var transport = new FakeBleGattTransport();
+        transport.AddCharacteristic(BhapticsGattProfile.DefaultNordicUart.ServiceUuid, BhapticsGattProfile.DefaultNordicUart.TxCharacteristicUuid);
+
+        using var bridge = new BhapticsBleBridge(
+            transport,
+            new FakeBleScanner(),
+            BhapticsDeviceModel.TactSuitX16,
+            options: new BhapticsBridgeOptions
+            {
+                ReconnectDelaysMs = [20, 35, 50]
+            });
+
+        Assert.True(await bridge.ConnectAsync("AA:BB:CC:DD:EE:10"));
+        Assert.Equal(1, transport.ConnectCalls);
+
+        // First reconnect attempt fails, second attempt must still run (not self-cancelled) and succeed
+        transport.FailNextConnects = 1;
+        transport.SimulateUnexpectedDisconnect();
+        Assert.False(bridge.IsConnected);
+
+        Assert.True(SpinWait.SpinUntil(() => bridge.IsConnected, 2000));
+        Assert.Equal(3, transport.ConnectCalls);
+        Assert.Equal(0, transport.CancelledConnectCalls);
+    }
+
+    [Fact]
+    public async Task TrueGearBridge_Reconnect_DoesNotCancelOwnToken_And_RetriesAcrossBackoffDelays()
+    {
+        var transport = new FakeBleGattTransport();
+        transport.AddCharacteristic(TrueGearBlePacketEncoder.ServiceUuid, TrueGearBlePacketEncoder.RxCharacteristicUuid);
+        transport.AddCharacteristic(TrueGearBlePacketEncoder.ServiceUuid, TrueGearBlePacketEncoder.TxCharacteristicUuid);
+
+        using var bridge = new TrueGearBleBridge(
+            transport,
+            new FakeBleScanner(),
+            options: new TrueGearBridgeOptions
+            {
+                ReconnectDelaysMs = [20, 35, 50]
+            });
+
+        Assert.True(await bridge.ConnectAsync("TT:AA:BB:CC:DD:01"));
+        Assert.Equal(1, transport.ConnectCalls);
+
+        transport.FailNextConnects = 1;
+        transport.SimulateUnexpectedDisconnect();
+        Assert.False(bridge.IsConnected);
+
+        Assert.True(SpinWait.SpinUntil(() => bridge.IsConnected, 2000));
+        Assert.Equal(3, transport.ConnectCalls);
+        Assert.Equal(0, transport.CancelledConnectCalls);
+    }
+
+    [Fact]
+    public async Task BleBridges_DisposeWithHungWrite_DoesNotThrowObjectDisposedException()
+    {
+        var transport = new FakeBleGattTransport { WriteDelayMs = 700 };
+        transport.AddCharacteristic(BhapticsGattProfile.DefaultNordicUart.ServiceUuid, BhapticsGattProfile.DefaultNordicUart.TxCharacteristicUuid);
+
+        var bridge = new BhapticsBleBridge(
+            transport,
+            new FakeBleScanner(),
+            BhapticsDeviceModel.TactalHead,
+            options: new BhapticsBridgeOptions
+            {
+                WriteTimeoutMs = 900,
+                DisposeEmergencyWaitMs = 50,
+                ReconnectDelaysMs = []
+            });
+
+        Assert.True(await bridge.ConnectAsync("AA:BB:CC:DD:EE:99"));
+        float[] pulse = new float[6];
+        pulse[0] = 1.0f;
+        bridge.SubmitFrame(pulse);
+
+        await Task.Delay(40);
+        Exception? ex = Record.Exception(() => bridge.Dispose());
+        Assert.Null(ex);
+        await Task.Delay(750);
+    }
+
+    [Fact]
+    public async Task BleBridges_TrackWriteFailureReasons_Timeouts_And_LatencyDiagnostics()
+    {
+        var transport = new FakeBleGattTransport();
+        transport.AddCharacteristic(BhapticsGattProfile.DefaultNordicUart.ServiceUuid, BhapticsGattProfile.DefaultNordicUart.TxCharacteristicUuid);
+
+        using var bridge = new BhapticsBleBridge(
+            transport,
+            new FakeBleScanner(),
+            BhapticsDeviceModel.TactalHead,
+            options: new BhapticsBridgeOptions
+            {
+                MinIntervalMs = 5,
+                WriteTimeoutMs = 40,
+                ReconnectDelaysMs = []
+            });
+
+        Assert.True(await bridge.ConnectAsync("AA:BB:CC:DD:EE:77"));
+
+        // 1. Force stack rejection on first write, then allow subsequent write to succeed
+        transport.ForcedWriteFailureReason = BleWriteFailureReason.RejectedByStack;
+        transport.FailNextWrites = 1;
+
+        float[] pulse = new float[6];
+        pulse[0] = 0.8f;
+        bridge.SubmitFrame(pulse);
+        Assert.True(SpinWait.SpinUntil(() => bridge.GetDiagnostics().FailedWrites >= 1, 1000));
+        var diagAfterReject = bridge.GetDiagnostics();
+        Assert.Equal(BleWriteFailureReason.RejectedByStack, diagAfterReject.LastFailureReason);
+
+        // 2. Force write timeout (120 ms > WriteTimeoutMs 40 ms)
+        transport.ForcedWriteFailureReason = null;
+        transport.WriteDelayMs = 120;
+        pulse[1] = 0.9f;
+        bridge.SubmitFrame(pulse);
+        Assert.True(SpinWait.SpinUntil(() => bridge.GetDiagnostics().TimeoutWrites >= 1, 1200));
+
+        var diagAfterTimeout = bridge.GetDiagnostics();
+        Assert.Equal(BleWriteFailureReason.Timeout, diagAfterTimeout.LastFailureReason);
+        Assert.True(diagAfterTimeout.TotalWrites >= 2);
+        Assert.True(diagAfterTimeout.AverageWriteDurationMs >= 0.0);
+
+        // 3. Normal fast write succeeds and records EmergencyStop delivery
+        transport.WriteDelayMs = 0;
+        bridge.EmergencyStop();
+        Assert.True(SpinWait.SpinUntil(() => bridge.LastEmergencyStopDelivered, 1000));
+        Assert.True(bridge.GetDiagnostics().LastEmergencyStopDelivered);
+    }
+
+    [Fact]
+    public async Task TrueGearBridge_SendTestEmsBothArms_ScalesCurrentByValidatedEms()
+    {
+        var transport = new FakeBleGattTransport();
+        transport.AddCharacteristic(TrueGearBlePacketEncoder.ServiceUuid, TrueGearBlePacketEncoder.RxCharacteristicUuid);
+        transport.AddCharacteristic(TrueGearBlePacketEncoder.ServiceUuid, TrueGearBlePacketEncoder.TxCharacteristicUuid);
+
+        using var bridge = new TrueGearBleBridge(
+            transport,
+            new FakeBleScanner(),
+            options: new TrueGearBridgeOptions { ReconnectDelaysMs = [] });
+        bridge.EmsIntensityPct = 50;
+
+        Assert.True(await bridge.ConnectAsync("TT:11:22:33:44:99"));
+
+        bridge.SendTestEmsBothArms(new EmsFrameParameters(MaxCurrentMa: 20f, FrequencyHz: 80f, PulseWidthUs: 200f, Enabled: true));
+        Assert.True(SpinWait.SpinUntil(() => transport.Writes.Count >= 1, 1000));
+        byte[] lowFrame = transport.Writes.Last().Payload;
+        ushort lowEndCurrent = (ushort)((lowFrame[13] << 8) | lowFrame[14]);
+
+        int beforeHigh = transport.Writes.Count;
+        bridge.SendTestEmsBothArms(new EmsFrameParameters(MaxCurrentMa: 80f, FrequencyHz: 80f, PulseWidthUs: 200f, Enabled: true));
+        Assert.True(SpinWait.SpinUntil(() => transport.Writes.Count > beforeHigh, 1000));
+        byte[] highFrame = transport.Writes.Last().Payload;
+        ushort highEndCurrent = (ushort)((highFrame[13] << 8) | highFrame[14]);
+
+        Assert.True(lowEndCurrent > 0);
+        Assert.True(highEndCurrent > lowEndCurrent);
+    }
+
     private sealed class FakeBleScanner : IBleScanner
     {
         public bool IsScanning { get; private set; }
@@ -311,7 +473,11 @@ public sealed class BleBridgeStateMachineTests
         public Dictionary<Guid, byte[]> ReadResponses { get; } = new();
         public bool EnableNotificationsResult { get; set; } = true;
         public int FailNextWrites { get; set; }
+        public int FailNextConnects { get; set; }
+        public int WriteDelayMs { get; set; }
+        public BleWriteFailureReason? ForcedWriteFailureReason { get; set; }
         public int ConnectCalls { get; private set; }
+        public int CancelledConnectCalls { get; private set; }
 
         public bool IsConnected => _connected;
         public string? ConnectedAddress { get; private set; }
@@ -327,7 +493,19 @@ public sealed class BleBridgeStateMachineTests
 
         public Task<bool> ConnectAsync(string address, CancellationToken ct = default)
         {
+            if (ct.IsCancellationRequested)
+            {
+                CancelledConnectCalls++;
+                ct.ThrowIfCancellationRequested();
+            }
+
             ConnectCalls++;
+            if (FailNextConnects > 0)
+            {
+                FailNextConnects--;
+                return Task.FromResult(false);
+            }
+
             ConnectedAddress = address;
             ConnectedName = "FakeBle";
             _connected = true;
@@ -354,23 +532,38 @@ public sealed class BleBridgeStateMachineTests
         public bool HasCharacteristic(Guid serviceUuid, Guid characteristicUuid)
             => _chars.Contains((serviceUuid, characteristicUuid));
 
-        public Task<bool> WriteWithoutResponseAsync(
+        public async Task<bool> WriteWithoutResponseAsync(
+            Guid serviceUuid,
+            Guid characteristicUuid,
+            ReadOnlyMemory<byte> payload,
+            CancellationToken ct = default)
+            => (await WriteWithoutResponseDetailedAsync(serviceUuid, characteristicUuid, payload, ct).ConfigureAwait(false)).Success;
+
+        public async Task<BleWriteResult> WriteWithoutResponseDetailedAsync(
             Guid serviceUuid,
             Guid characteristicUuid,
             ReadOnlyMemory<byte> payload,
             CancellationToken ct = default)
         {
+            if (WriteDelayMs > 0)
+            {
+                await Task.Delay(WriteDelayMs, ct).ConfigureAwait(false);
+            }
+
+            ct.ThrowIfCancellationRequested();
+
             if (!_connected)
-                return Task.FromResult(false);
+                return BleWriteResult.Fail(BleWriteFailureReason.NotConnected);
 
             if (FailNextWrites > 0)
             {
                 FailNextWrites--;
-                return Task.FromResult(false);
+                var reason = ForcedWriteFailureReason ?? BleWriteFailureReason.RejectedByStack;
+                return BleWriteResult.Fail(reason, "Simulated write failure");
             }
 
             Writes.Enqueue((characteristicUuid, payload.ToArray(), Stopwatch.GetTimestamp()));
-            return Task.FromResult(true);
+            return BleWriteResult.Ok;
         }
 
         public Task<byte[]?> ReadCharacteristicAsync(
