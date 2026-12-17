@@ -104,6 +104,9 @@ public sealed class LoomRuntimeHost : IDisposable
     private int _bhapticsEnabledState = -1;
     private int _owoIngressPort = -1;
     private int _trueGearPort = -1;
+    private IPAddress? _udpBind;
+    private IPAddress? _bhapticsBind;
+    private IPAddress? _trueGearBind;
     private volatile int _lastAthPacketsPerSec;
     private volatile bool _debugLogPacketsToDisk;
     private volatile string _activeGameId = "*";
@@ -757,7 +760,7 @@ public sealed class LoomRuntimeHost : IDisposable
         IPAddress ingressBind = ResolveIngressBindAddress(cfg);
 
         // 1. UDP ABI ingress
-        if (_udpReceiver == null || _udpPort != cfg.LocalUdpEventPort)
+        if (_udpReceiver == null || _udpPort != cfg.LocalUdpEventPort || _udpBind != ingressBind)
         {
             if (_udpReceiver != null)
             {
@@ -771,6 +774,7 @@ public sealed class LoomRuntimeHost : IDisposable
                 _udpReceiver.ActiveGameAnnounced += QueueActiveGameIdChange;
                 _udpReceiver.Start();
                 _udpPort = cfg.LocalUdpEventPort;
+                _udpBind = ingressBind;
             }
             catch (SocketException ex) when (ex.SocketErrorCode == SocketError.AddressAlreadyInUse)
             {
@@ -831,7 +835,7 @@ public sealed class LoomRuntimeHost : IDisposable
             }
             _bhapticsEnabledState = 0;
         }
-        else if (_bhapticsServer == null || _bhapticsEnabledState != 1)
+        else if (_bhapticsServer == null || _bhapticsEnabledState != 1 || _bhapticsBind != ingressBind)
         {
             if (_bhapticsServer != null)
             {
@@ -843,6 +847,7 @@ public sealed class LoomRuntimeHost : IDisposable
                 _bhapticsServer = new VirtualBhapticsServer(_engine, bindAddress: ingressBind);
                 _bhapticsServer.Start();
                 _bhapticsEnabledState = 1;
+                _bhapticsBind = ingressBind;
             }
             catch (SocketException ex) when (ex.SocketErrorCode == SocketError.AddressAlreadyInUse)
             {
@@ -920,7 +925,7 @@ public sealed class LoomRuntimeHost : IDisposable
             }
             _trueGearPort = -1;
         }
-        else if (_trueGearServer != null && _trueGearPort == cfg.VirtualTrueGearListenPort)
+        else if (_trueGearServer != null && _trueGearPort == cfg.VirtualTrueGearListenPort && _trueGearBind == ingressBind)
         {
             _trueGearServer.LoadEffAssetsFromDirectory(Path.Combine(cfg.PacksDirectory, "GeneralEffect"));
         }
@@ -938,6 +943,7 @@ public sealed class LoomRuntimeHost : IDisposable
                 _trueGearServer.LoadEffAssetsFromDirectory(Path.Combine(cfg.PacksDirectory, "GeneralEffect"));
                 _trueGearServer.Start();
                 _trueGearPort = cfg.VirtualTrueGearListenPort;
+                _trueGearBind = ingressBind;
             }
             catch (SocketException ex) when (ex.SocketErrorCode == SocketError.AddressAlreadyInUse)
             {

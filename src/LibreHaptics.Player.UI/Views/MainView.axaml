@@ -32,7 +32,7 @@
       </Border>
 
       <!-- 2-Column Workspace: Fixed Hardware Sidebar (320px) + Browser-Tabbed Console (*) -->
-      <Grid Grid.Row="2" ColumnDefinitions="320,*" ColumnSpacing="10">
+      <Grid Grid.Row="2" ColumnDefinitions="320,*" ColumnSpacing="10" IsVisible="{Binding IsDeveloperView}">
         <views:DeviceSidebarView Grid.Column="0" />
 
         <Border Grid.Column="1" Classes="panel" Padding="0">
@@ -53,6 +53,9 @@
           </TabControl>
         </Border>
       </Grid>
+
+      <!-- Phone relay USER view: events-from-PC, vest link, PC->phone endpoint -->
+      <views:UserRelayView Grid.Row="2" IsVisible="{Binding IsUserView}" />
     </Grid>
 
     <!-- Add Hardware Modal -->

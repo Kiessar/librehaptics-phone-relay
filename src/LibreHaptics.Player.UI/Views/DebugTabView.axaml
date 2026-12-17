@@ -27,6 +27,10 @@
                          FontSize="11" FontFamily="monospace" Foreground="{StaticResource LhAccent}" />
               <TextBlock Text="{Binding BleDiagnosticsText}"
                          FontSize="11" FontFamily="monospace" Foreground="{StaticResource LhTextSecondary}" TextWrapping="Wrap" />
+              <TextBlock Text="{Binding NetworkStatusText}"
+                         FontSize="11" FontFamily="monospace" Foreground="{StaticResource LhAccent}" TextWrapping="Wrap" />
+              <TextBlock Text="{Binding LastEventText, StringFormat='PC events: {0}'}"
+                         FontSize="11" FontFamily="monospace" Foreground="{StaticResource LhTextSecondary}" />
               <TextBlock Text="{Binding TrackedGameProcessText}"
                          IsVisible="{Binding IsDesktopPlatform}"
                          FontSize="11" FontFamily="monospace" Foreground="{StaticResource LhTextMuted}" />

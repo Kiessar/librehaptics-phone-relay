@@ -54,6 +54,25 @@
       <ScrollViewer VerticalScrollBarVisibility="Auto">
         <StackPanel Spacing="12">
 
+          <!-- Phone relay network (Android phone build) -->
+          <Border Classes="card" IsVisible="{Binding IsMobilePlatform}">
+            <StackPanel Spacing="8">
+              <TextBlock Text="PHONE RELAY NETWORK" Classes="section" />
+              <TextBlock Text="{Binding NetworkStatusText}"
+                         FontSize="11"
+                         FontFamily="monospace"
+                         Foreground="{StaticResource LhAccent}"
+                         TextWrapping="Wrap" />
+              <CheckBox Content="{Binding ExposeIngressLabel}"
+                        IsChecked="{Binding ExposeIngressOnLan}"
+                        Foreground="{StaticResource LhTextPrimary}" />
+              <TextBlock Text="Press SAVE &amp; APPLY to rebind the emulator sockets without restarting the app."
+                         Classes="muted"
+                         FontSize="11"
+                         TextWrapping="Wrap" />
+            </StackPanel>
+          </Border>
+
           <!-- Desktop & Tray Settings (PC only) -->
           <Border Classes="card" IsVisible="{Binding ShowDesktopSettings}">
             <StackPanel Spacing="8">

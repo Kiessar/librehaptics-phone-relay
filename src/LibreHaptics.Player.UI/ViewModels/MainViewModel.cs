@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.Net.NetworkInformation;
 using Avalonia.Media;
 using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
@@ -91,6 +92,29 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty] private int _selectedCombatClockIndex = 4; // 500 Hz
     [ObservableProperty] private string _settingsFeedbackText = string.Empty;
 
+    // --- Phone relay: user/developer view split + live link indicators ---
+    private DispatcherTimer? _relayPulseTimer;
+    private long _lastObservedPacketCount;
+    private DateTime _lastPacketUtc = DateTime.MinValue;
+    private int _cfgTrueGearPort = 18233;
+    private int _cfgUdpPort = 19800;
+
+    [ObservableProperty] private bool _isDeveloperView;
+    [ObservableProperty] private bool _isReceivingEvents;
+    [ObservableProperty] private string _eventLinkStatusText = "WAITING FOR PC";
+    [ObservableProperty] private IBrush _eventLinkBrush = UiPalette.StatusDisconnected;
+    [ObservableProperty] private string _lastEventText = "no events yet";
+    [ObservableProperty] private bool _isVestConnected;
+    [ObservableProperty] private string _vestLinkStatusText = "VEST NOT CONNECTED";
+    [ObservableProperty] private IBrush _vestLinkBrush = UiPalette.StatusDisconnected;
+    [ObservableProperty] private string _vestBatteryText = "Battery: --";
+    [ObservableProperty] private TrueGearDeviceViewModel? _primaryVest;
+    [ObservableProperty] private string _networkStatusText = "Network: unknown";
+    [ObservableProperty] private string _userEndpointText = "ws://<phone-ip>:18233";
+    [ObservableProperty] private string _userRelayHintText = "PC relay: python truegear_relay.py <this phone's IP>";
+    [ObservableProperty] private string _ingressBindAddress = "127.0.0.1";
+    [ObservableProperty] private bool _exposeIngressOnLan;
+
     // --- Desktop behavior settings ---
     [ObservableProperty] private bool _minimizeToTrayOnClose = true;
     [ObservableProperty] private bool _startMinimized;
@@ -174,6 +198,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     public bool HasActiveGame => !string.IsNullOrWhiteSpace(ActiveGameId) && !string.Equals(ActiveGameId, "*", StringComparison.Ordinal);
 
+    public bool IsUserView => !IsDeveloperView;
+    public bool IsMobilePlatform => !IsDesktopPlatform;
+    public string ViewModeBadgeText => IsDeveloperView ? "DEV VIEW" : "USER VIEW";
+    public string ExposeIngressLabel => $"Expose emulators on LAN (bind 0.0.0.0, phone relay) · now: {IngressBindAddress}";
+
     public string ActiveGameBadgeText
     {
         get
@@ -219,6 +248,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             () => { },
             err => ErrorBanner = err);
         RebuildAvailableDevices();
+        _isDeveloperView = true; // design-time preview shows the full console
+        UpdateNetworkStatus();
     }
 
     public MainViewModel(
@@ -259,6 +290,114 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         _installer.UnknownSourcesRequired += NotifyUnknownSourcesRequired;
 
         RebuildAvailableDevices();
+
+        // Phone build (Standalone) opens in the simple USER view; desktop keeps the full DEV console.
+        InitializeRelayMonitor(platformHost.Capabilities.IsDesktop);
+    }
+
+    private void InitializeRelayMonitor(bool developerDefault)
+    {
+        _isDeveloperView = developerDefault;
+        _relayPulseTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
+        _relayPulseTimer.Tick += (_, _) => UpdateRelayIndicators();
+        _relayPulseTimer.Start();
+        UpdateNetworkStatus();
+    }
+
+    partial void OnIsDeveloperViewChanged(bool value)
+    {
+        OnPropertyChanged(nameof(IsUserView));
+        OnPropertyChanged(nameof(ViewModeBadgeText));
+    }
+
+    [RelayCommand]
+    private void ShowUserView() => IsDeveloperView = false;
+
+    [RelayCommand]
+    private void ShowDeveloperView() => IsDeveloperView = true;
+
+    partial void OnExposeIngressOnLanChanged(bool value)
+    {
+        if (_isLoadingConfig) return;
+        IngressBindAddress = value ? "0.0.0.0" : "127.0.0.1";
+        OnPropertyChanged(nameof(ExposeIngressLabel));
+        UpdateNetworkStatus();
+    }
+
+    partial void OnIngressBindAddressChanged(string value)
+    {
+        OnPropertyChanged(nameof(ExposeIngressLabel));
+        UpdateNetworkStatus();
+    }
+
+    /// <summary>Called every 250 ms: drives the "events received" pulse and last-event age on both views.</summary>
+    private void UpdateRelayIndicators()
+    {
+        if (_disposed) return;
+        DateTime now = DateTime.UtcNow;
+        bool receiving = _lastPacketUtc != DateTime.MinValue
+                         && (now - _lastPacketUtc).TotalMilliseconds < 1500;
+        if (IsReceivingEvents != receiving)
+        {
+            IsReceivingEvents = receiving;
+            EventLinkBrush = receiving ? UiPalette.StatusConnected : UiPalette.StatusDisconnected;
+            EventLinkStatusText = receiving
+                ? "RECEIVING EVENTS"
+                : (_lastPacketUtc == DateTime.MinValue ? "WAITING FOR PC" : "IDLE (NO EVENTS)");
+        }
+        LastEventText = _lastPacketUtc == DateTime.MinValue
+            ? "no events yet"
+            : $"last event {(now - _lastPacketUtc).TotalSeconds:0.0} s ago · {ReceivedPackets} total";
+    }
+
+    private void UpdateNetworkStatus()
+    {
+        string bind = string.IsNullOrWhiteSpace(IngressBindAddress) ? "127.0.0.1" : IngressBindAddress.Trim();
+        bool lan = bind is "0.0.0.0" or "::";
+        (string? ip, string iface) = GetLanEndpoint();
+        string ipText = ip is null
+            ? "no LAN IPv4 found (WiFi off?)"
+            : $"{ip}{(iface.Length > 0 ? $" ({iface})" : "")}";
+        if (lan)
+        {
+            NetworkStatusText =
+                $"LAN IP: {ipText} · bind {bind} · TrueGear ws :{_cfgTrueGearPort} · UDP ABI :{_cfgUdpPort}";
+            UserEndpointText = $"ws://{ip ?? "<phone-ip>"}:{_cfgTrueGearPort}";
+            UserRelayHintText = (ip is null
+                ? "Connect the phone to WiFi, then start on the PC: "
+                : $"On the PC: python truegear_relay.py {ip}") + $"  (+ --udp for UDP :{_cfgUdpPort})";
+        }
+        else
+        {
+            NetworkStatusText =
+                $"LAN OFF (bind {bind}) — enable the LAN checkbox in SETTINGS to accept the PC relay · LAN IP: {ipText}";
+            UserEndpointText = "LAN OFF — enable \"Expose emulators on LAN\" in SETTINGS";
+            UserRelayHintText = "The emulator sockets are bound to loopback only.";
+        }
+    }
+
+    private static (string? Ip, string Iface) GetLanEndpoint()
+    {
+        try
+        {
+            foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (ni.OperationalStatus != OperationalStatus.Up) continue;
+                if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+                foreach (var ua in ni.GetIPProperties().UnicastAddresses)
+                {
+                    if (ua.Address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork) continue;
+                    string s = ua.Address.ToString();
+                    if (s.StartsWith("169.254.", StringComparison.Ordinal)) continue;
+                    return (s, ni.Name);
+                }
+            }
+        }
+        catch
+        {
+            // network enumeration can throw on restricted Android builds; the UI just shows "no LAN IPv4"
+        }
+        return (null, string.Empty);
     }
 
     partial void OnSelectedFilterIndexChanged(int value) => RebuildFilteredGames();
@@ -424,6 +563,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         EnableTrueGearEmulator = cfg.EnableTrueGearEmulator;
         EnableOwoEmulator = cfg.EnableOwoEmulator;
         EnableCs2GsiBridge = cfg.EnableCs2GsiBridge;
+        IngressBindAddress = string.IsNullOrWhiteSpace(cfg.IngressBindAddress) ? "127.0.0.1" : cfg.IngressBindAddress.Trim();
+        ExposeIngressOnLan = IngressBindAddress is "0.0.0.0" or "::";
+        _cfgTrueGearPort = cfg.VirtualTrueGearListenPort > 0 ? cfg.VirtualTrueGearListenPort : 18233;
+        _cfgUdpPort = cfg.LocalUdpEventPort > 0 ? cfg.LocalUdpEventPort : 19800;
+        UpdateNetworkStatus();
     }
 
     private static List<string> InferLegacyModules(PlayerConfig cfg)
@@ -454,6 +598,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         ClockFrequencyHz = dto.ClockFrequencyHz;
         ActiveGameId = string.IsNullOrWhiteSpace(dto.ActiveGameId) ? "*" : dto.ActiveGameId;
         ActiveVoices = dto.ActiveVoices;
+        if (dto.ReceivedPackets > _lastObservedPacketCount && dto.ReceivedPackets > 0)
+        {
+            _lastPacketUtc = DateTime.UtcNow; // fresh events from the PC -> "receiving" pulse
+        }
+        _lastObservedPacketCount = dto.ReceivedPackets;
         ReceivedPackets = dto.ReceivedPackets;
         PeakChargeUc = dto.PeakChargeUc;
         KillSwitchActive = dto.KillSwitchActive;
@@ -534,6 +683,18 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         {
             device.ApplyServiceStatus(dto);
         }
+
+        // Phone relay USER view: reflect the TrueGear vest link directly from the device module.
+        var vest = InstalledDevices.OfType<TrueGearDeviceViewModel>().FirstOrDefault();
+        if (!ReferenceEquals(PrimaryVest, vest)) PrimaryVest = vest;
+        bool vestConnected = vest?.IsConnected == true;
+        if (IsVestConnected != vestConnected)
+        {
+            IsVestConnected = vestConnected;
+            VestLinkStatusText = vestConnected ? "VEST CONNECTED" : "VEST NOT CONNECTED";
+            VestLinkBrush = vestConnected ? UiPalette.StatusConnected : UiPalette.StatusDisconnected;
+        }
+        VestBatteryText = vest?.BatteryText ?? "Battery: --";
 
         AudioToHaptics.ApplyServiceStatus(dto);
 
@@ -909,6 +1070,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         cfg.EnableTrueGearEmulator = EnableTrueGearEmulator;
         cfg.EnableOwoEmulator = EnableOwoEmulator;
         cfg.EnableCs2GsiBridge = EnableCs2GsiBridge;
+        cfg.IngressBindAddress = ExposeIngressOnLan ? "0.0.0.0" : "127.0.0.1";
 
         AudioToHaptics.WriteToConfig(cfg);
 
@@ -1765,6 +1927,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        _relayPulseTimer?.Stop();
         if (_installer != null)
         {
             _installer.ApkInstallCompleted -= OnApkInstallCompleted;
