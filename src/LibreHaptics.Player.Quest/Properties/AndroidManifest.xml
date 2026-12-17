@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
           xmlns:tools="http://schemas.android.com/tools"
-          package="org.librehaptics.player.quest">
+          package="org.librehaptics.player.phone">
 
   <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="34" />
 
@@ -40,7 +40,7 @@
 
   <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
 
-  <application android:label="LibreHaptics Player Lite"
+  <application android:label="LibreHaptics Phone Relay"
                android:icon="@mipmap/ic_launcher"
                android:roundIcon="@mipmap/ic_launcher_round"
                android:allowBackup="false"
@@ -54,11 +54,6 @@
               android:screenOrientation="landscape"
               android:resizeableActivity="true"
               android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|density|keyboardHidden">
-      <layout android:defaultWidth="1024dp"
-              android:defaultHeight="576dp"
-              android:minWidth="800dp"
-              android:minHeight="450dp"
-              android:gravity="center" />
       <intent-filter>
         <action android:name="android.intent.action.MAIN" />
         <category android:name="android.intent.category.LAUNCHER" />

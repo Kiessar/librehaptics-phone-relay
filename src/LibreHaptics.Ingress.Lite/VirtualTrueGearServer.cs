@@ -31,6 +31,7 @@ public sealed class VirtualTrueGearServer : IDisposable
 
     private readonly LoomLiteEngine _engine;
     private readonly int _listenPort;
+    private readonly IPAddress _bindAddress;
     private readonly IReadOnlyList<ActuatorDefinition> _trueGearTopology = DeviceTopologies.CreateTrueGearVest();
     private readonly ConcurrentDictionary<string, TrueGearEffectObject> _effAssets = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<TcpClient, byte> _activeClients = new();
@@ -44,10 +45,11 @@ public sealed class VirtualTrueGearServer : IDisposable
     public long ProcessedMessageCount { get; private set; }
     public int RegisteredEffAssetCount => _effAssets.Count;
 
-    public VirtualTrueGearServer(LoomLiteEngine engine, int listenPort = DefaultPort)
+    public VirtualTrueGearServer(LoomLiteEngine engine, int listenPort = DefaultPort, IPAddress? bindAddress = null)
     {
         _engine = engine ?? throw new ArgumentNullException(nameof(engine));
         _listenPort = listenPort;
+        _bindAddress = bindAddress ?? IPAddress.Loopback;
     }
 
     public void Start()
@@ -59,7 +61,7 @@ public sealed class VirtualTrueGearServer : IDisposable
         TcpListener? listener = null;
         try
         {
-            listener = new TcpListener(IPAddress.Loopback, _listenPort);
+            listener = new TcpListener(_bindAddress, _listenPort);
             listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
             listener.Start();
             _listener = listener;

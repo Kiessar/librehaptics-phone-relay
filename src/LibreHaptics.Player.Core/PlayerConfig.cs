@@ -32,6 +32,13 @@ public sealed class PlayerConfig
     public byte TrueGearEmsIntensityPct { get; set; } = 30;
     public int VirtualTrueGearListenPort { get; set; } = VirtualTrueGearServer.DefaultPort;
 
+    /// <summary>
+    /// Bind address for the local emulator/ingress listeners (TrueGear/bHaptics WebSocket,
+    /// UDP ABI). Loopback on desktop; phone relay builds default to 0.0.0.0 so a PC on the
+    /// same LAN can reach the Android service.
+    /// </summary>
+    public string IngressBindAddress { get; set; } = "127.0.0.1";
+
     /// <summary>Installed hardware cards displayed in the left device sidebar.</summary>
     public List<string> InstalledDeviceModules { get; set; } = new() { "TrueGearBle" };
 
@@ -123,6 +130,9 @@ public static class PlayerConfigStore
         if (capabilities != null)
         {
             cfg.GameCatalogUrl = capabilities.DefaultCatalogUrl;
+            // Android standalone (phone relay / Quest): accept ingress from the LAN, not just loopback.
+            if (capabilities.TargetKind == PlatformTargetKind.Standalone)
+                cfg.IngressBindAddress = "0.0.0.0";
         }
         if (!string.IsNullOrWhiteSpace(defaultPacksDirectory))
         {

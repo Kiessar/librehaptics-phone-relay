@@ -1,3 +1,4 @@
+using System.Net;
 using System.Net.Sockets;
 using System.Numerics;
 using System.Text;
@@ -746,10 +747,14 @@ public sealed class LoomRuntimeHost : IDisposable
         }
     }
 
+    private static IPAddress ResolveIngressBindAddress(PlayerConfig cfg)
+        => IPAddress.TryParse(cfg.IngressBindAddress?.Trim(), out var ip) ? ip : IPAddress.Loopback;
+
     private void ApplyIngressServersLocked(PlayerConfig cfg, List<IDisposable> toDispose)
     {
         if (_engine == null) return;
         _emulatorWarnings.Clear();
+        IPAddress ingressBind = ResolveIngressBindAddress(cfg);
 
         // 1. UDP ABI ingress
         if (_udpReceiver == null || _udpPort != cfg.LocalUdpEventPort)
@@ -762,7 +767,7 @@ public sealed class LoomRuntimeHost : IDisposable
             _udpPort = -1;
             try
             {
-                _udpReceiver = new UdpEventReceiver(_engine, cfg.LocalUdpEventPort);
+                _udpReceiver = new UdpEventReceiver(_engine, cfg.LocalUdpEventPort, ingressBind);
                 _udpReceiver.ActiveGameAnnounced += QueueActiveGameIdChange;
                 _udpReceiver.Start();
                 _udpPort = cfg.LocalUdpEventPort;
@@ -835,7 +840,7 @@ public sealed class LoomRuntimeHost : IDisposable
             }
             try
             {
-                _bhapticsServer = new VirtualBhapticsServer(_engine);
+                _bhapticsServer = new VirtualBhapticsServer(_engine, bindAddress: ingressBind);
                 _bhapticsServer.Start();
                 _bhapticsEnabledState = 1;
             }
@@ -929,7 +934,7 @@ public sealed class LoomRuntimeHost : IDisposable
             _trueGearPort = -1;
             try
             {
-                _trueGearServer = new VirtualTrueGearServer(_engine, cfg.VirtualTrueGearListenPort);
+                _trueGearServer = new VirtualTrueGearServer(_engine, cfg.VirtualTrueGearListenPort, ingressBind);
                 _trueGearServer.LoadEffAssetsFromDirectory(Path.Combine(cfg.PacksDirectory, "GeneralEffect"));
                 _trueGearServer.Start();
                 _trueGearPort = cfg.VirtualTrueGearListenPort;
