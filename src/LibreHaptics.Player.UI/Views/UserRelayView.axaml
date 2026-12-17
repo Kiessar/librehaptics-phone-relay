@@ -34,7 +34,7 @@
         <TextBlock Text="{Binding VestBatteryText}" FontSize="12" FontFamily="monospace"
                    Foreground="{StaticResource LhTextSecondary}" />
         <Button Classes="lh-btn" Content="{Binding PrimaryVest.ScanButtonText, FallbackValue='CONNECT BLE'}"
-                Command="{Binding PrimaryVest.ScanBleCommand}" HorizontalAlignment="Stretch" />
+                Command="{Binding PrimaryVest.ConnectCommand}" HorizontalAlignment="Stretch" />
         <TextBlock Text="Pair the vest in DEV VIEW (sidebar) if it never connects." FontSize="11"
                    Classes="muted" TextWrapping="Wrap" />
       </StackPanel>

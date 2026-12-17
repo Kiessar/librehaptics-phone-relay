@@ -248,7 +248,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             () => { },
             err => ErrorBanner = err);
         RebuildAvailableDevices();
-        _isDeveloperView = true; // design-time preview shows the full console
+        IsDeveloperView = true; // design-time preview shows the full console
         UpdateNetworkStatus();
     }
 
@@ -297,7 +297,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     private void InitializeRelayMonitor(bool developerDefault)
     {
-        _isDeveloperView = developerDefault;
+        IsDeveloperView = developerDefault;
         _relayPulseTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
         _relayPulseTimer.Tick += (_, _) => UpdateRelayIndicators();
         _relayPulseTimer.Start();
