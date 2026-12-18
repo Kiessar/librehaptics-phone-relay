@@ -28,11 +28,15 @@ import collections
 import hashlib
 import hmac
 import http.server
+import itertools
 import json
+import math
 import os
+import re
 import secrets
 import socket
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -223,6 +227,7 @@ class RelayState:
                             "source": target["source"]} if target else None),
                 "pairing": dict(self.pairing),
                 "logs": list(self.logs),
+                "router": self.router.describe() if getattr(self, "router", None) is not None else None,
             }
 
 
@@ -400,6 +405,10 @@ def http_short_error(code: int, text: str) -> bytes:
 
 def handle_client(state: RelayState, client: socket.socket) -> None:
     peer = client.getpeername()
+    router = getattr(state, "router", None)
+    if router is not None and router.route() == "librehaptics":
+        router.serve_truegear_connection(client)
+        return
     target = state.resolve_target()
     if not target:
         try:
@@ -433,9 +442,10 @@ def serve_relay(state: RelayState) -> None:
         server.bind(("127.0.0.1", state.listen_port))
     except OSError as exc:
         sys.exit(f"Cannot bind 127.0.0.1:{state.listen_port} ({exc}).\n"
-                 "TrueGear Player is probably still running and holding the port - close it and retry.")
+                 "TrueGear Player or LibreHaptics' TrueGear emulator is probably still running and holding the port - "
+                 "close TrueGear Player / disable the LibreHaptics TrueGear emulator and retry.")
     server.listen(16)
-    print(f"[relay] forwarding 127.0.0.1:{state.listen_port} -> selected phone :{state.phone_port}", flush=True)
+    print(f"[relay] 127.0.0.1:{state.listen_port}: TrueGear WS -> phone relay (auto switch to LibreHaptics UDP when it runs)", flush=True)
     while True:
         client, _ = server.accept()
         try:
@@ -479,6 +489,1035 @@ def serve_udp(phone: str, listen_port: int, phone_port: int) -> None:
                     local.sendto(data, key.data)
                 except OSError:
                     pass
+
+
+# ----------------------------------------------------------------------------- LibreHaptics unified ingress
+
+LH_UDP_PORT = 19800
+BHAPTICS_PORT = 15881
+BHAPTICS_SECONDARY_PORT = 15882
+BHAPTICS_LEGACY_PORT = 14801
+WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+LH_COLS_X = (-0.75, -0.25, 0.25, 0.75)
+LH_ROWS_Y = (0.80, 0.40, 0.00, -0.40, -0.80)
+_FNV_OFFSET = 2166136261
+_FNV_PRIME = 16777619
+_LH_SEQ = itertools.count(1)
+
+BUS_CRITICAL_IMPACT, BUS_WEAPON_RECOIL, BUS_ENVIRONMENT, BUS_PLAYER_VITALS, BUS_UI_FEEDBACK = 0, 1, 2, 3, 4
+ZONE_TORSO, ZONE_HEAD, ZONE_ARM_LEFT, ZONE_ARM_RIGHT, ZONE_HAND_LEFT, ZONE_HAND_RIGHT, ZONE_FEET = 0, 1, 2, 3, 4, 5, 6
+FLAG_ACTIVE_BRAKING, FLAG_HEADSHOT = 1, 8
+
+
+def clamp(value: float, lo: float, hi: float) -> float:
+    return lo if value < lo else hi if value > hi else value
+
+
+def fnv1a32(text: str) -> int:
+    """FNV-1a 32-bit over UTF-8 with ASCII A-Z folded to lowercase - mirrors LH_EffectHash.ComputeFnv1a32."""
+    if not text:
+        return 0
+    h = _FNV_OFFSET
+    for b in text.encode("utf-8"):
+        if 65 <= b <= 90:
+            b += 32
+        h ^= b
+        h = (h * _FNV_PRIME) & 0xFFFFFFFF
+    return h
+
+
+def _ci_get(obj, *names, default=None):
+    if not isinstance(obj, dict):
+        return default
+    lowered = None
+    for name in names:
+        if name in obj:
+            return obj[name]
+    lowered = {str(k).lower(): v for k, v in obj.items()}
+    for name in names:
+        key = str(name).lower()
+        if key in lowered:
+            return lowered[key]
+    return default
+
+
+def _ci_str(obj, *names, default="") -> str:
+    v = _ci_get(obj, *names)
+    return v.strip() if isinstance(v, str) else default
+
+
+def _ci_num(obj, *names, default: float = 0.0) -> float:
+    v = _ci_get(obj, *names)
+    if isinstance(v, bool):
+        return default
+    if isinstance(v, (int, float)):
+        return float(v)
+    return default
+
+
+def _ci_int(obj, *names, default: int = 0) -> int:
+    return int(round(_ci_num(obj, *names, default=float(default))))
+
+
+def _ci_bool(obj, *names, default: bool = False) -> bool:
+    v = _ci_get(obj, *names)
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, str):
+        return v.strip().lower() in ("true", "1", "yes")
+    if isinstance(v, (int, float)):
+        return v != 0
+    return default
+
+
+def lh_kinetic_packet(position, energy: float, sharpness: float = 0.8, base_freq_hz: float = 180.0,
+                      decay_ms: float = 45.0, spread_radius: float = 0.08, bus: int = 0, zone: int = 0,
+                      flags: int = FLAG_ACTIVE_BRAKING, effect_hash: int = 0) -> bytes:
+    """64-byte LH_EventPacket (ABI v1.1) Parametric C.1 packet - mirrors LH_EventPacket.CreateKinetic."""
+    return struct.pack(
+        "<QIBBBBHHfffffffffB3sI", 0, next(_LH_SEQ) & 0xFFFFFFFF, bus & 0xFF, 0, zone & 0xFF, 0,
+        flags & 0xFFFF, 0, float(position[0]), float(position[1]), float(position[2]),
+        float(spread_radius), float(energy), float(sharpness), float(base_freq_hz), 0.0,
+        float(decay_ms), 0, b"\x00\x00\x00", effect_hash & 0xFFFFFFFF)
+
+
+def lh_stop_packet(effect_hash: int) -> bytes:
+    """64-byte Control frame LH_ControlOp.StopByHash - mirrors LH_EventPacket.CreateStopByHash(true)."""
+    pkt = bytearray(64)
+    struct.pack_into("<I", pkt, 8, next(_LH_SEQ) & 0xFFFFFFFF)
+    pkt[13] = 3  # LH_PayloadType.Control
+    struct.pack_into("<I", pkt, 36, 2)  # LH_ControlOp.StopByHash (pcm_offset slot)
+    struct.pack_into("<I", pkt, 60, effect_hash & 0xFFFFFFFF)
+    return bytes(pkt)
+
+
+def bhaptics_angle_position(angle_x_deg: float, y_shift: float):
+    rad = math.radians(angle_x_deg)
+    return (-math.sin(rad), clamp(y_shift * 2.0, -1.0, 1.0), math.cos(rad))
+
+
+def bhaptics_path_position(x_norm: float, y_norm: float, is_back: bool):
+    return (clamp((x_norm - 0.5) * 2.0, -1.0, 1.0), clamp(-(y_norm - 0.5) * 2.0, -1.0, 1.0),
+            -1.0 if is_back else 1.0)
+
+
+# ---- TrueGear -> LH packets (mirrors VirtualTrueGearServer.ConvertEffectObjectToScheduledPackets)
+
+def truegear_motor_position(canonical_index: int):
+    if 0 <= canonical_index <= 19:
+        row, col = divmod(canonical_index, 4)
+        return (LH_COLS_X[col], LH_ROWS_Y[row], 1.0)
+    if 100 <= canonical_index <= 119:
+        row, col = divmod(canonical_index - 100, 4)
+        return (LH_COLS_X[col], LH_ROWS_Y[row], -1.0)
+    return None
+
+
+def truegear_effect_events(effect: dict, source_override: str | None = None):
+    """Effect JSON -> list of {delay_ms, kind, event kwargs}, same geometry as the C# TrueGear server."""
+    tracks = _ci_get(effect, "tracks", "trackList", default=[]) or []
+    name = _ci_str(effect, "uuid", "Uuid", "name", "Name") or "truegear"
+    if source_override:
+        name = source_override
+    effect_hash = fnv1a32(name) or 1
+    out = []
+    for track in tracks if isinstance(tracks, list) else []:
+        if not isinstance(track, dict):
+            continue
+        indices = _ci_get(track, "index", "Index", default=[]) or []
+        try:
+            indices = [int(i) for i in indices]
+        except Exception:
+            indices = []
+        if not indices:
+            continue
+        peak = max(_ci_int(track, "start_intensity", "StartIntensity", default=0),
+                   _ci_int(track, "end_intensity", "EndIntensity", default=0))
+        if peak <= 0:
+            continue
+        start_ms = _ci_int(track, "start_time", "StartTime", default=0)
+        end_ms = _ci_int(track, "end_time", "EndTime", default=0)
+        delay = max(0, start_ms)
+        action_raw = _ci_get(track, "action_type", "ActionType", default="Shake")
+        electrical = (isinstance(action_raw, (int, float)) and not isinstance(action_raw, bool) and int(action_raw) == 1) \
+            or (isinstance(action_raw, str) and action_raw.strip().lower() in ("electrical", "1"))
+        energy = clamp(peak / 100.0, 0.0, 1.5)
+        if electrical:
+            once = _ci_bool(track, "once", "Once", default=False)
+            raw_duration = float(end_ms - start_ms)
+            decay_ms = 40.0 if (once and raw_duration <= 0.0) else max(1.0, raw_duration)
+            interval = _ci_int(track, "interval", "Interval", default=0)
+            freq = clamp(1000.0 / max(10, interval), 5.0, 120.0) if interval > 0 else 80.0
+            has_left = 0 in indices
+            has_right = 100 in indices
+            if not has_left and not has_right:
+                has_left = True
+            if has_left:
+                out.append({"delay_ms": delay, "kind": "ems", "label": name, "hash": effect_hash, "kwargs": {
+                    "position": (-1.4, 0.35, 0.2), "energy": energy, "sharpness": 1.0, "base_freq_hz": freq,
+                    "decay_ms": decay_ms, "spread_radius": 0.35, "bus": BUS_CRITICAL_IMPACT,
+                    "zone": ZONE_ARM_LEFT, "flags": FLAG_ACTIVE_BRAKING, "effect_hash": effect_hash, "label": name}})
+            if has_right:
+                out.append({"delay_ms": delay, "kind": "ems", "label": name, "hash": effect_hash, "kwargs": {
+                    "position": (1.4, 0.35, 0.2), "energy": energy, "sharpness": 1.0, "base_freq_hz": freq,
+                    "decay_ms": decay_ms, "spread_radius": 0.35, "bus": BUS_CRITICAL_IMPACT,
+                    "zone": ZONE_ARM_RIGHT, "flags": FLAG_ACTIVE_BRAKING, "effect_hash": effect_hash, "label": name}})
+            continue
+        decay_ms = max(1.0, float(end_ms - start_ms))
+        positions = [p for p in (truegear_motor_position(i) for i in indices) if p is not None]
+        if positions:
+            n = len(positions)
+            centroid = (sum(p[0] for p in positions) / n, sum(p[1] for p in positions) / n,
+                        sum(p[2] for p in positions) / n)
+        else:
+            n = 0
+            centroid = (0.0, 0.0, 1.0)
+        max_dist = 0.0
+        for p in positions:
+            d = math.sqrt((centroid[0] - p[0]) ** 2 + (centroid[1] - p[1]) ** 2 + (centroid[2] - p[2]) ** 2)
+            max_dist = max(max_dist, d)
+        spread = clamp(max(0.38, (n / 40.0) * 0.8, max_dist + 0.22), 0.05, 1.0)
+        mode = str(_ci_get(track, "intensity_mode", "IntensityMode", default="Const") or "").strip().lower()
+        if mode == "fade":
+            sharpness = 0.35 if _ci_int(track, "end_intensity", "EndIntensity", default=0) > _ci_int(
+                track, "start_intensity", "StartIntensity", default=0) else 0.85
+        elif mode == "fadeinandout":
+            sharpness = 0.55
+        else:
+            sharpness = 0.70
+        out.append({"delay_ms": delay, "kind": "shake", "label": name, "hash": effect_hash, "kwargs": {
+            "position": centroid, "energy": energy, "sharpness": sharpness, "base_freq_hz": 140.0,
+            "decay_ms": decay_ms, "spread_radius": spread, "bus": BUS_CRITICAL_IMPACT, "zone": ZONE_TORSO,
+            "flags": FLAG_ACTIVE_BRAKING, "effect_hash": effect_hash, "label": name}})
+    return out
+
+
+def decode_effect_body(body) -> dict | None:
+    if not isinstance(body, str):
+        return None
+    text = body.strip()
+    if not text:
+        return None
+    try:
+        raw = text if text.startswith("{") else base64.b64decode(text).decode("utf-8", "replace")
+        obj = json.loads(raw)
+    except Exception:
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def encode_effect_body(effect: dict) -> str:
+    return base64.b64encode(json.dumps(effect, separators=(",", ":")).encode("utf-8")).decode("ascii")
+
+
+def synth_truegear_fallback_effect(uuid: str) -> dict:
+    return {"name": uuid, "uuid": uuid, "keep": False, "priority": 0, "tracks": [{
+        "action_type": "Shake", "intensity_mode": "Const", "start_time": 0, "end_time": 120,
+        "start_intensity": 60, "end_intensity": 30, "once": False, "interval": 0, "index": [5, 6]}]}
+
+
+# ---- bHaptics -> LH packets (mirrors VirtualBhapticsServer)
+
+def bhaptics_parse_project(project) -> dict:
+    """Extract the spatial hints and layer timings TactToLhfxConverter derives from a .tact project."""
+    meta = {"freq": 180.0, "decay": 80.0, "position": (0.0, 0.4, 1.0), "spread": 0.08, "keyframes": []}
+    if not isinstance(project, dict):
+        return meta
+    tracks = _ci_get(project, "tracks", "Tracks")
+    if not isinstance(tracks, list):
+        return meta
+    for track in tracks:
+        if not isinstance(track, dict):
+            continue
+        track_name = _ci_str(track, "name", "Name")
+        effects = _ci_get(track, "effects", "Effects")
+        if not isinstance(effects, list):
+            continue
+        for eff in effects:
+            if not isinstance(eff, dict):
+                continue
+            modes = _ci_str(eff, "modes", "Modes", "mode", "Mode").lower()
+            points = _ci_get(eff, "pointList", "pathPoints")
+            is_path = modes == "path_mode" or points is not None
+            is_dot = modes == "dot_mode" or _ci_get(eff, "dotPoints") is not None
+            hint = _ci_str(eff, "layout", "Layout", "position", "Position") or track_name
+            is_back = "back" in hint.lower()
+            if is_path:
+                if isinstance(points, list):
+                    for pt in points:
+                        if not isinstance(pt, dict):
+                            continue
+                        x = _ci_num(pt, "x", "X", default=0.5)
+                        y = _ci_num(pt, "y", "Y", default=0.5)
+                        if _ci_get(pt, "time", "offsetTime") is not None:
+                            tv = _ci_num(pt, "time", "offsetTime", default=0.0)
+                        else:
+                            tv = 0.0
+                        t_ms = tv * 1000.0 if tv <= 60.0 else tv
+                        meta["keyframes"].append({"time_ms": max(0.0, t_ms), "position": bhaptics_path_position(x, y, is_back)})
+                meta["freq"], meta["decay"] = 200.0, 120.0
+            elif is_dot:
+                motors = []
+                inner = _ci_get(eff, "effects", "Effects")
+                if isinstance(inner, list):
+                    for motor in inner:
+                        if not isinstance(motor, dict):
+                            continue
+                        idx = _ci_int(motor, "index", "Index", default=-1)
+                        inten = _ci_num(motor, "intensity", "Intensity", default=0.0)
+                        if 0 <= idx < 20 and inten > 0:
+                            motors.append((idx, inten))
+                else:
+                    idx = _ci_int(eff, "index", "Index", default=-1)
+                    inten = _ci_num(eff, "intensity", "Intensity", default=0.0)
+                    if 0 <= idx < 20 and inten > 0:
+                        motors.append((idx, inten))
+                if motors:
+                    sx = sum(LH_COLS_X[idx % 4] * (inten / 100.0) for idx, inten in motors)
+                    sy = sum(LH_ROWS_Y[idx // 4] * (inten / 100.0) for idx, inten in motors)
+                    sw = sum(inten / 100.0 for _, inten in motors)
+                    if sw > 1e-6:
+                        meta["position"] = (sx / sw, sy / sw, -1.0 if is_back else 1.0)
+                        meta["spread"] = clamp(math.sqrt(len(motors) / 20.0) * 0.35, 0.05, 0.8)
+                meta["freq"], meta["decay"] = 160.0, 80.0
+    if len(meta["keyframes"]) > 1:
+        meta["keyframes"].sort(key=lambda k: k["time_ms"])
+    return meta
+
+
+def bhaptics_device_status_json(active_keys: list[str]) -> str:
+    devices = [
+        ("TactSuit X40", "Vest"), ("Tactal", "Head"), ("Tactosy_Left", "ForearmL"), ("Tactosy_Right", "ForearmR"),
+        ("TactGlove_Left", "HandL"), ("TactGlove_Right", "HandR"), ("TactFoot_Left", "FootL"), ("TactFoot_Right", "FootR"),
+    ]
+    payload = {
+        "connected": True, "status": "Success", "message": "LH Relay Virtual bHaptics Server", "version": "2.4.0",
+        "ActiveKeys": active_keys[:32], "ConnectedDeviceCount": len(devices),
+        "DeviceList": [{"DeviceName": name, "Address": f"LH:RELAY:{i + 1:02d}", "Position": pos,
+                        "IsConnected": True, "IsPaired": True, "Battery": 100} for i, (name, pos) in enumerate(devices)],
+    }
+    return json.dumps(payload)
+
+
+# ---- WebSocket framing helpers
+
+def ws_send_frame(sock: socket.socket, opcode: int, payload: bytes = b"") -> None:
+    if isinstance(payload, str):
+        payload = payload.encode("utf-8")
+    header = bytearray([0x80 | (opcode & 0x0F)])
+    n = len(payload)
+    if n < 126:
+        header.append(n)
+    elif n < 65536:
+        header.append(126)
+        header += struct.pack("!H", n)
+    else:
+        header.append(127)
+        header += struct.pack("!Q", n)
+    sock.sendall(bytes(header) + payload)
+
+
+class WsReader:
+    def __init__(self, sock: socket.socket, initial: bytes = b""):
+        self.sock = sock
+        self.buf = initial
+
+    def _read_exact(self, n: int) -> bytes:
+        while len(self.buf) < n:
+            chunk = self.sock.recv(max(4096, n - len(self.buf)))
+            if not chunk:
+                raise EOFError("websocket closed")
+            self.buf += chunk
+        out, self.buf = self.buf[:n], self.buf[n:]
+        return out
+
+    def read_message(self) -> str | None:
+        """Returns the next complete text message (str), or None after a close frame / EOF."""
+        fragments: list[bytes] = []
+        total = 0
+        while True:
+            try:
+                head = self._read_exact(2)
+            except (EOFError, OSError):
+                return None
+            b1, b2 = head[0], head[1]
+            fin = bool(b1 & 0x80)
+            opcode = b1 & 0x0F
+            masked = bool(b2 & 0x80)
+            length = b2 & 0x7F
+            try:
+                if length == 126:
+                    length = struct.unpack("!H", self._read_exact(2))[0]
+                elif length == 127:
+                    length = struct.unpack("!Q", self._read_exact(8))[0]
+                if length > 4 * 1024 * 1024:
+                    return None
+                mask = self._read_exact(4) if masked else b""
+                payload = self._read_exact(length) if length else b""
+            except (EOFError, OSError):
+                return None
+            if masked and payload:
+                payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+            if opcode == 0x8:  # close
+                try:
+                    ws_send_frame(self.sock, 0x8, b"")
+                except OSError:
+                    pass
+                return None
+            if opcode == 0x9:  # ping
+                try:
+                    ws_send_frame(self.sock, 0xA, payload)
+                except OSError:
+                    return None
+                continue
+            if opcode == 0xA:  # pong
+                continue
+            if opcode in (0x0, 0x1):
+                fragments.append(payload)
+                total += len(payload)
+                if total > 4 * 1024 * 1024:
+                    return None
+            if fin:
+                return b"".join(fragments).decode("utf-8", "replace")
+
+
+def read_http_head(sock: socket.socket, timeout: float = 5.0) -> tuple[bytes, bytes]:
+    """Reads HTTP request headers; returns (header including CRLFCRLF, bytes already read after it)."""
+    sock.settimeout(timeout)
+    buf = b""
+    try:
+        while b"\r\n\r\n" not in buf and len(buf) < 65536:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+    except OSError:
+        pass
+    sep = buf.find(b"\r\n\r\n")
+    if sep < 0:
+        return buf, b""
+    return buf[:sep + 4], buf[sep + 4:]
+
+
+def http_ws_accept(head: bytes) -> str | None:
+    text = head.decode("latin-1", "replace")
+    match = re.search(r"Sec-WebSocket-Key:\s*([^\r\n]+)", text, re.I)
+    if not match:
+        return None
+    key = match.group(1).strip()
+    return base64.b64encode(hashlib.sha1((key + WS_MAGIC_GUID).encode("ascii", "ignore")).digest()).decode("ascii")
+
+
+def _scan_librehaptics_processes() -> list[str]:
+    names: list[str] = []
+    try:
+        if os.name == "nt":
+            out = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True, timeout=5).stdout
+            for line in out.splitlines():
+                low = line.lower()
+                if "librehaptics" in low:
+                    names.append(line.split(",", 1)[0].strip('"'))
+        elif sys.platform.startswith("linux"):
+            for pid in os.listdir("/proc"):
+                if not pid.isdigit():
+                    continue
+                try:
+                    with open(f"/proc/{pid}/comm", "r", encoding="utf-8", errors="replace") as fh:
+                        comm = fh.read().strip()
+                    matched = "librehaptics" in comm.lower()
+                    if not matched:
+                        with open(f"/proc/{pid}/cmdline", "rb") as fh:
+                            cmd = fh.read().replace(b"\x00", b" ").decode("utf-8", "replace")
+                        low = cmd.lower()
+                        matched = "librehaptics" in low and "truegear_relay" not in low and "python" not in low
+                        if matched:
+                            comm = cmd[:60]
+                    if matched:
+                        names.append(comm)
+                except OSError:
+                    continue
+        else:
+            out = subprocess.run(["pgrep", "-fl", "librehaptics"], capture_output=True, text=True, timeout=5).stdout
+            for line in out.splitlines():
+                if "truegear_relay" not in line.lower():
+                    names.append(line.strip()[:60])
+    except Exception:
+        pass
+    return sorted(set(n for n in names if n))
+
+
+class UnifiedRouter:
+    """Routes protocol events either into LibreHaptics desktop (LH_EventPacket UDP) or to the paired phone."""
+
+    def __init__(self, state: "RelayState", route_setting: str = "auto", lh_host: str = "127.0.0.1",
+                 lh_port: int = LH_UDP_PORT, bhaptics_port: int = BHAPTICS_PORT,
+                 bhaptics_legacy_port: int | None = BHAPTICS_LEGACY_PORT, listen_port: int = TRUEGEAR_WS_PORT):
+        self.state = state
+        self.route_setting = route_setting if route_setting in ("auto", "phone", "librehaptics") else "auto"
+        self.lh_host = lh_host
+        self.lh_port = lh_port
+        self.bhaptics_port = bhaptics_port
+        self.bhaptics_legacy_port = bhaptics_legacy_port
+        self.listen_port = listen_port
+        self.lock = threading.RLock()
+        self.librehaptics_running = False
+        self.librehaptics_names: list[str] = []
+        self._last_route_logged: str | None = None
+        self.bhaptics_ports_bound: list[int] = []
+        self.tg_registered: dict[str, dict] = {}
+        self.bh_key_meta: dict[str, dict] = {}
+        self.active_keys: dict[int, str] = {}
+        self.timers: set[threading.Timer] = set()
+        self.epoch = 0
+        self.stats = {"lh_packets": 0, "phone_events": 0, "tg_clients": 0, "bh_clients": 0}
+        self._udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+
+    # ---- routing decision
+    def route(self) -> str:
+        if self.route_setting in ("phone", "librehaptics"):
+            return self.route_setting
+        return "librehaptics" if self.librehaptics_running else "phone"
+
+    def detect_once(self) -> None:
+        names = _scan_librehaptics_processes()
+        running = bool(names)
+        with self.lock:
+            changed = running != self.librehaptics_running
+            self.librehaptics_running = running
+            self.librehaptics_names = names
+        if changed:
+            if running:
+                self.state.log(f"[route] LibreHaptics desktop detected ({', '.join(names[:3])}) - events go to LH UDP {self.lh_host}:{self.lh_port}")
+            else:
+                self.state.log("[route] LibreHaptics desktop not running - TrueGear relay uses the phone target")
+
+    def start(self) -> None:
+        self.detect_once()
+        threading.Thread(target=self._detection_loop, daemon=True, name="lh-detect").start()
+        ports = []
+        if self.bhaptics_port:
+            ports.append(self.bhaptics_port)
+        if self.bhaptics_legacy_port and self.bhaptics_legacy_port != self.bhaptics_port:
+            ports.append(self.bhaptics_legacy_port)
+        for port in ports:
+            threading.Thread(target=self._bhaptics_server_loop, args=(port,), daemon=True, name=f"bh-{port}").start()
+
+    def _detection_loop(self) -> None:
+        while True:
+            time.sleep(3.0)
+            self.detect_once()
+
+    def describe(self) -> dict:
+        route = self.route()
+        return {"route": route, "setting": self.route_setting,
+                "librehaptics_running": self.librehaptics_running,
+                "librehaptics_processes": list(self.librehaptics_names),
+                "lh_host": self.lh_host, "lh_port": self.lh_port,
+                "bhaptics_port": self.bhaptics_port, "bhaptics_ports_bound": list(self.bhaptics_ports_bound),
+                "bhaptics_legacy_port": self.bhaptics_legacy_port,
+                "lh_packets": self.stats["lh_packets"], "phone_events": self.stats["phone_events"],
+                "tg_registered": len(self.tg_registered), "bh_keys": len(self.bh_key_meta),
+                "active_keys": len(self.active_keys)}
+
+    # ---- scheduling
+    def schedule(self, delay_ms: float, fn) -> None:
+        epoch = self.epoch
+        if delay_ms <= 0.5:
+            self._run_scheduled(epoch, fn)
+            return
+
+        def runner() -> None:
+            with self.lock:
+                self.timers.discard(timer)
+            self._run_scheduled(epoch, fn)
+
+        timer = threading.Timer(delay_ms / 1000.0, runner)
+        timer.daemon = True
+        with self.lock:
+            self.timers.add(timer)
+        timer.start()
+
+    def _run_scheduled(self, epoch: int, fn) -> None:
+        if epoch != self.epoch:
+            return
+        try:
+            fn()
+        except Exception as exc:
+            self.state.log(f"[route] scheduled emit failed: {exc}")
+
+    # ---- sink
+    def emit_kinetic(self, position, energy: float, sharpness: float = 0.8, base_freq_hz: float = 180.0,
+                     decay_ms: float = 45.0, spread_radius: float = 0.08, bus: int = 0, zone: int = 0,
+                     flags: int = FLAG_ACTIVE_BRAKING, effect_hash: int = 0, label: str = "") -> None:
+        h = int(effect_hash) & 0xFFFFFFFF
+        if self.route() == "librehaptics":
+            pkt = lh_kinetic_packet(position, energy, sharpness, base_freq_hz, decay_ms, spread_radius, bus, zone, flags, h)
+            try:
+                self._udp.sendto(pkt, (self.lh_host, self.lh_port))
+                self.stats["lh_packets"] += 1
+            except OSError as exc:
+                self.state.log(f"[lh] UDP send to {self.lh_host}:{self.lh_port} failed: {exc}")
+            if h:
+                with self.lock:
+                    self.active_keys[h] = label or f"0x{h:08X}"
+            return
+        # Phone sink: pick the nearest TrueGear motors around the TCS position and send a real Shake effect.
+        indices = truegear_indices_for_position(position, spread_radius)
+        intensity = int(clamp(round(energy * 100.0), 1, 150))
+        duration_ms = int(clamp(round(decay_ms), 30, 8000))
+        effect_uuid = label or f"lh-{h:08x}"
+        effect = {"name": effect_uuid, "uuid": effect_uuid, "keep": False, "priority": 0, "tracks": [{
+            "action_type": "Shake", "intensity_mode": "FadeInAndOut", "start_time": 0, "end_time": duration_ms,
+            "start_intensity": intensity, "end_intensity": intensity, "once": False, "interval": 0, "index": indices}]}
+        payload = json.dumps({"Method": "play_effect_by_content", "Body": encode_effect_body(effect)})
+        try:
+            res = ws_send_text(self.listen_port, payload)
+            if res.get("ok"):
+                self.stats["phone_events"] += 1
+            if h:
+                with self.lock:
+                    self.active_keys[h] = label or effect_uuid
+        except OSError as exc:
+            self.state.log(f"[route] phone emit failed: {exc}")
+
+    def stop_hash(self, effect_hash: int, label: str = "") -> None:
+        h = int(effect_hash) & 0xFFFFFFFF
+        if not h:
+            return
+        with self.lock:
+            key_label = self.active_keys.pop(h, "") or label
+        if self.route() == "librehaptics":
+            try:
+                self._udp.sendto(lh_stop_packet(h), (self.lh_host, self.lh_port))
+            except OSError:
+                pass
+        elif key_label:
+            try:
+                ws_send_text(self.listen_port, json.dumps({"Method": "stop", "Uuid": key_label}))
+            except OSError:
+                pass
+
+    def stop_key(self, key: str) -> None:
+        self.stop_hash(fnv1a32(key) or 1, key)
+
+    def stop_all(self) -> None:
+        with self.lock:
+            self.epoch += 1
+            timers = list(self.timers)
+            self.timers.clear()
+            hashes = dict(self.active_keys)
+            self.active_keys.clear()
+        for t in timers:
+            t.cancel()
+        if self.route() == "librehaptics":
+            for h in hashes:
+                try:
+                    self._udp.sendto(lh_stop_packet(h), (self.lh_host, self.lh_port))
+                except OSError:
+                    pass
+        elif hashes or True:
+            try:
+                ws_send_text(self.listen_port, json.dumps({"Method": "stop_all"}))
+            except OSError:
+                pass
+
+    # ---- TrueGear ingest (LibreHaptics route)
+    def play_truegear_effect(self, effect: dict, source_override: str | None = None) -> None:
+        events = truegear_effect_events(effect, source_override)
+        if not events:
+            return
+        name = events[0]["label"]
+        self.state.log(f"[lh] TrueGear effect {name}: {len(events)} packet(s) -> {self.route()} sink")
+        for item in events:
+            kwargs = item["kwargs"]
+            if item["kind"] == "ems":
+                kwargs = dict(kwargs)
+            self.schedule(item["delay_ms"], lambda kw=kwargs: self.emit_kinetic(**kw))
+
+    def serve_truegear_connection(self, client: socket.socket) -> None:
+        peer = client.getpeername()
+        head, rest = read_http_head(client)
+        accept = http_ws_accept(head)
+        if not accept:
+            try:
+                client.sendall(http_short_error(400, "WebSocket upgrade required"))
+            except OSError:
+                pass
+            client.close()
+            return
+        try:
+            client.sendall(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                            f"Sec-WebSocket-Accept: {accept}\r\n\r\n").encode("ascii"))
+        except OSError:
+            client.close()
+            return
+        client.settimeout(None)
+        self.stats["tg_clients"] += 1
+        req_line = head.split(b"\r\n", 1)[0].decode("latin-1", "replace")
+        self.state.log(f"[lh] TrueGear client {peer[0]}:{peer[1]} connected ({req_line}) - mapping to LibreHaptics UDP {self.lh_host}:{self.lh_port}")
+        reader = WsReader(client, rest)
+        try:
+            while True:
+                msg = reader.read_message()
+                if msg is None:
+                    break
+                resp = self.process_truegear_message(msg)
+                if resp:
+                    ws_send_frame(client, 0x1, resp)
+        except Exception:
+            pass
+        finally:
+            try:
+                client.close()
+            except OSError:
+                pass
+            self.state.log(f"[lh] TrueGear client {peer[0]}:{peer[1]} disconnected")
+
+    def process_truegear_message(self, text: str) -> str | None:
+        try:
+            root = json.loads(text)
+        except Exception:
+            return None
+        if not isinstance(root, dict):
+            return None
+        method = _ci_str(root, "Method", "method").lower()
+        if method in ("play_no_registered", "play_effect_by_content"):
+            body = _ci_get(root, "Body", "body", "Result", "result")
+            effect = decode_effect_body(body)
+            if effect is not None:
+                self.play_truegear_effect(effect)
+            return None
+        if method in ("play", "play_effect", "play_effect_by_uuid"):
+            event = _ci_str(root, "Uuid", "uuid", "EventName", "eventName", "Body", "body", "Result", "result")
+            if event:
+                found = self.tg_registered.get(event.lower())
+                if found is not None:
+                    self.play_truegear_effect(found, event)
+                else:
+                    self.state.log(f"[lh] TrueGear key '{event}' not registered - ignored")
+            return None
+        if method in ("seek_by_uuid", "pre_seek_effect"):
+            uuid = _ci_str(root, "Uuid", "uuid", "EventName", "eventName", "Body", "body")
+            if uuid:
+                found = self.tg_registered.get(uuid.lower()) or synth_truegear_fallback_effect(uuid)
+                return json.dumps({"Method": "seek_by_uuid", "Result": encode_effect_body(found)}, separators=(",", ":"))
+            return '{"Method":"seek_by_uuid","Result":""}'
+        if method == "register":
+            body = _ci_get(root, "Body", "body", "Result", "result")
+            effect = decode_effect_body(body)
+            name = _ci_str(root, "EventName", "eventName")
+            if effect is not None:
+                keys = [name] if name else []
+                for f in ("Uuid", "uuid", "Name", "name"):
+                    v = effect.get(f)
+                    if isinstance(v, str) and v.strip():
+                        keys.append(v.strip())
+                for k in keys:
+                    self.tg_registered[k.lower()] = effect
+            return None
+        if method in ("ping", "status"):
+            return '{"connected":true,"device":"TrueGear Vest (LH Virtual)","status":"OK"}'
+        if method in ("stop", "stop_all"):
+            key = _ci_str(root, "Uuid", "uuid", "EventName", "eventName", "Body", "body")
+            if method == "stop" and key:
+                self.stop_key(key)
+            else:
+                self.stop_all()
+            return '{"status":"stopped"}'
+        return None
+
+    # ---- bHaptics ingest
+    def _bhaptics_server_loop(self, port: int) -> None:
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            srv.bind(("127.0.0.1", port))
+            srv.listen(16)
+        except OSError as exc:
+            srv.close()
+            self.state.log(f"[bhaptics] port {port} busy ({exc}) - bHaptics ingress on this port disabled")
+            return
+        with self.lock:
+            if port not in self.bhaptics_ports_bound:
+                self.bhaptics_ports_bound.append(port)
+        self.state.log(f"[bhaptics] listening on ws://127.0.0.1:{port} (SDK1 Submit dot/path/key -> LibreHaptics format)")
+        while True:
+            try:
+                client, _ = srv.accept()
+            except OSError:
+                break
+            try:
+                client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+            threading.Thread(target=self.serve_bhaptics_connection, args=(client, port), daemon=True).start()
+
+    def serve_bhaptics_connection(self, client: socket.socket, port: int) -> None:
+        peer = client.getpeername()
+        head, rest = read_http_head(client)
+        accept = http_ws_accept(head)
+        status_json = bhaptics_device_status_json(list(self.active_keys.values()))
+        if not accept:
+            body = status_json.encode("utf-8")
+            try:
+                client.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                               + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii") + body)
+            except OSError:
+                pass
+            client.close()
+            return
+        try:
+            client.sendall(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                            f"Sec-WebSocket-Accept: {accept}\r\n\r\n").encode("ascii"))
+            ws_send_frame(client, 0x1, status_json)
+        except OSError:
+            client.close()
+            return
+        client.settimeout(None)
+        self.stats["bh_clients"] += 1
+        req_line = head.split(b"\r\n", 1)[0].decode("latin-1", "replace")
+        self.state.log(f"[bhaptics] client {peer[0]}:{peer[1]} connected on :{port} ({req_line})")
+        reader = WsReader(client, rest)
+        try:
+            while True:
+                msg = reader.read_message()
+                if msg is None:
+                    break
+                resp = self.process_bhaptics_message(msg)
+                if resp:
+                    ws_send_frame(client, 0x1, resp)
+        except Exception:
+            pass
+        finally:
+            try:
+                client.close()
+            except OSError:
+                pass
+            self.state.log(f"[bhaptics] client {peer[0]}:{peer[1]} disconnected")
+
+    def process_bhaptics_message(self, text: str) -> str | None:
+        try:
+            root = json.loads(text)
+        except Exception:
+            return None
+        if not isinstance(root, dict):
+            return None
+        status_json = lambda: bhaptics_device_status_json(list(self.active_keys.values()))
+
+        register = _ci_get(root, "Register", "register")
+        if isinstance(register, list):
+            for item in register:
+                if not isinstance(item, dict):
+                    continue
+                key = _ci_str(item, "Key", "key")
+                if not key:
+                    continue
+                project = _ci_get(item, "Project", "project", default=item)
+                self.bh_key_meta[key.lower()] = bhaptics_parse_project(project)
+                self.state.log(f"[bhaptics] registered key '{key}' ({self.bh_key_meta[key.lower()]['freq']:.0f} Hz layer)")
+        submit = _ci_get(root, "Submit", "submit")
+        if isinstance(submit, list):
+            for item in submit:
+                if isinstance(item, dict):
+                    self._bhaptics_submit(item)
+        play = _ci_get(root, "Play", "play")
+        if isinstance(play, dict):
+            name = _ci_str(play, "eventName", "EventName") or "sdk2_event"
+            intensity = _ci_num(play, "intensity", "Intensity", default=1.0)
+            duration = _ci_num(play, "duration", "Duration", default=1.0)
+            has_spatial = any(_ci_get(play, n) is not None and isinstance(_ci_get(play, n), (int, float))
+                              for n in ("angleX", "offsetAngleX", "offsetY"))
+            override = bhaptics_angle_position(_ci_num(play, "angleX", "offsetAngleX", default=0.0),
+                                               _ci_num(play, "offsetY", default=0.0)) if has_spatial else None
+            self._bhaptics_emit_key(name, intensity, duration, override)
+        if _ci_get(root, "StopAll", "stopAll") is not None:
+            self.stop_all()
+            return status_json()
+        for prop in ("Stop", "stop", "StopByEvent", "stopByEvent"):
+            if prop in root:
+                key = self._bhaptics_extract_key(root[prop])
+                if key:
+                    self.stop_key(key)
+                else:
+                    self.stop_all()
+                return status_json()
+        for prop in ("IsPlaying", "isPlaying", "IsPlayingByEvent", "isPlayingByEvent"):
+            if prop in root:
+                key = self._bhaptics_extract_key(root[prop])
+                active = list(self.active_keys.values())
+                playing = bool(active) if not key else (fnv1a32(key) in self.active_keys)
+                return json.dumps({"isPlaying": playing, "key": key or "", "ActiveKeys": active})
+        if "Command" in root or "command" in root:
+            cmd = str(_ci_get(root, "Command", "command") or "")
+            low = cmd.lower()
+            if any(w in low for w in ("device", "ping", "status", "isplaying")):
+                return status_json()
+            if low in ("stopall", "turnoffall"):
+                self.stop_all()
+                return status_json()
+        if _ci_get(root, "GetDeviceList", "getDeviceList") is not None:
+            return status_json()
+        return None
+
+    @staticmethod
+    def _bhaptics_extract_key(value) -> str:
+        if isinstance(value, str):
+            return value.strip()
+        if isinstance(value, dict):
+            return _ci_str(value, "eventName", "EventName", "key", "Key")
+        return ""
+
+    def _bhaptics_submit(self, item: dict) -> None:
+        typ = (_ci_str(item, "Type", "type") or "key").lower()
+        key = _ci_str(item, "Key", "key") or "bhaptics_event"
+        params = _ci_get(item, "Parameters", "parameters")
+        intensity = _ci_num(params, "intensity", "Intensity", default=1.0) if isinstance(params, dict) else 1.0
+        duration = _ci_num(params, "duration", "Duration", default=1.0) if isinstance(params, dict) else 1.0
+        override = None
+        if isinstance(params, dict) and any(_ci_get(params, n) is not None and isinstance(_ci_get(params, n), (int, float))
+                                            for n in ("offsetAngleX", "offsetY")):
+            override = bhaptics_angle_position(_ci_num(params, "offsetAngleX", default=0.0),
+                                               _ci_num(params, "offsetY", default=0.0))
+        if typ in ("key", "submitregistered"):
+            self._bhaptics_emit_key(key, intensity, duration, override)
+        elif typ == "dot":
+            position = _ci_str(item, "Position", "position") or "VestFront"
+            dots: list[tuple[int, float]] = []
+            dot_arr = _ci_get(item, "DotPoints", "dotPoints")
+            if isinstance(dot_arr, list):
+                for d in dot_arr:
+                    if isinstance(d, dict):
+                        dots.append((_ci_int(d, "Index", "index", default=0), _ci_num(d, "Intensity", "intensity", default=0.0)))
+            else:
+                mv = _ci_get(item, "motorValues")
+                if isinstance(mv, list):
+                    for i, v in enumerate(mv):
+                        if isinstance(v, (int, float)) and not isinstance(v, bool):
+                            dots.append((i, float(v)))
+            if dots:
+                self._bhaptics_emit_dot(key, position, dots)
+        elif typ in ("turnoff", "stop"):
+            if key:
+                self.stop_key(key)
+        elif typ in ("turnoffall", "stopall"):
+            self.stop_all()
+        elif typ == "path":
+            position = _ci_str(item, "Position", "position") or "VestFront"
+            is_back = "back" in position.lower()
+            pts = _ci_get(item, "PathPoints", "pathPoints")
+            if isinstance(pts, list):
+                h = fnv1a32(key) or 1
+                for pt in pts:
+                    if not isinstance(pt, dict):
+                        continue
+                    x = _ci_num(pt, "X", "x", default=0.5)
+                    y = _ci_num(pt, "Y", "y", default=0.5)
+                    val = _ci_num(pt, "Intensity", "intensity", default=100.0)
+                    self.emit_kinetic(bhaptics_path_position(x, y, is_back), clamp(val / 100.0, 0.0, 1.5),
+                                      sharpness=0.7, base_freq_hz=140.0, decay_ms=60.0, spread_radius=0.15,
+                                      bus=BUS_CRITICAL_IMPACT, zone=ZONE_TORSO, effect_hash=h, label=key)
+
+    def _bhaptics_emit_key(self, key: str, intensity: float, duration: float, override_pos=None) -> None:
+        if not math.isfinite(intensity):
+            intensity = 1.0
+        if not math.isfinite(duration):
+            duration = 1.0
+        energy = clamp(intensity, 0.0, 1.5)
+        safe_duration = clamp(duration, 0.05, 20.0)
+        meta = self.bh_key_meta.get(key.lower()) or {"freq": 180.0, "decay": 80.0, "position": (0.0, 0.4, 1.0),
+                                                     "spread": 0.08, "keyframes": []}
+        h = fnv1a32(key) or 1
+        if override_pos is not None or not meta.get("keyframes"):
+            pos = override_pos if override_pos is not None else meta["position"]
+            decay = clamp(safe_duration * 1000.0, 20.0, 8000.0)
+            self.emit_kinetic(pos, energy, sharpness=0.8, base_freq_hz=meta["freq"], decay_ms=decay,
+                              spread_radius=meta["spread"], bus=BUS_CRITICAL_IMPACT, zone=ZONE_TORSO,
+                              effect_hash=h, label=key)
+            return
+        for kf in meta["keyframes"]:
+            t_ms = clamp(kf["time_ms"], 0.0, 20000.0)
+            pos = kf["position"]
+            self.schedule(t_ms, lambda p=pos: self.emit_kinetic(
+                p, energy, sharpness=0.8, base_freq_hz=meta["freq"], decay_ms=meta["decay"],
+                spread_radius=meta["spread"], bus=BUS_CRITICAL_IMPACT, zone=ZONE_TORSO,
+                effect_hash=h, label=key))
+
+    def _bhaptics_emit_dot(self, key: str, position: str, dots: list[tuple[int, float]]) -> None:
+        low = position.lower()
+        h = fnv1a32(key) or 1
+        max_norm = clamp(max((v for _, v in dots), default=0.0) / 100.0, 0.0, 1.0)
+        if "head" in low:
+            self.emit_kinetic((0.0, 1.4, 0.8), max_norm, sharpness=0.7, base_freq_hz=160.0, decay_ms=70.0,
+                              spread_radius=0.25, bus=BUS_CRITICAL_IMPACT, zone=ZONE_HEAD, flags=FLAG_HEADSHOT,
+                              effect_hash=h, label=key)
+            return
+        if "handl" in low:
+            self.emit_kinetic((-1.8, 0.4, 0.8), max_norm, sharpness=0.8, base_freq_hz=180.0, decay_ms=50.0,
+                              spread_radius=0.15, bus=BUS_UI_FEEDBACK, zone=ZONE_HAND_LEFT, effect_hash=h, label=key)
+            return
+        if "handr" in low:
+            self.emit_kinetic((1.8, 0.4, 0.8), max_norm, sharpness=0.8, base_freq_hz=180.0, decay_ms=50.0,
+                              spread_radius=0.15, bus=BUS_UI_FEEDBACK, zone=ZONE_HAND_RIGHT, effect_hash=h, label=key)
+            return
+        if "forearml" in low or "arml" in low:
+            self.emit_kinetic((-1.5, 0.5, 0.6), max_norm, sharpness=0.7, base_freq_hz=150.0, decay_ms=65.0,
+                              spread_radius=0.2, bus=BUS_CRITICAL_IMPACT, zone=ZONE_ARM_LEFT, effect_hash=h, label=key)
+            return
+        if "forearmr" in low or "armr" in low:
+            self.emit_kinetic((1.5, 0.5, 0.6), max_norm, sharpness=0.7, base_freq_hz=150.0, decay_ms=65.0,
+                              spread_radius=0.2, bus=BUS_CRITICAL_IMPACT, zone=ZONE_ARM_RIGHT, effect_hash=h, label=key)
+            return
+        if "foot" in low:
+            self.emit_kinetic((0.0, -1.5, 0.3), max_norm, sharpness=0.6, base_freq_hz=90.0, decay_ms=80.0,
+                              spread_radius=0.3, bus=BUS_ENVIRONMENT, zone=ZONE_FEET, effect_hash=h, label=key)
+            return
+        is_back = "back" in low
+        sum_w = sum_x = sum_y = sum_z = 0.0
+        max_norm_i = 0.0
+        positions: list[tuple] = []
+        for raw_index, raw_intensity in dots:
+            if raw_intensity <= 0.01:
+                continue
+            topo_idx = raw_index + 20 if (is_back and raw_index < 20) else raw_index
+            if 0 <= topo_idx < 40:
+                k = topo_idx if topo_idx < 20 else topo_idx - 20
+                row, col = divmod(k, 4)
+                pos = (LH_COLS_X[col], LH_ROWS_Y[row], 1.0 if topo_idx < 20 else -1.0)
+            else:
+                pos = (0.0, 0.0, -1.0 if is_back else 1.0)
+            weight = clamp(raw_intensity, 0.0, 100.0)
+            sum_x += pos[0] * weight
+            sum_y += pos[1] * weight
+            sum_z += pos[2] * weight
+            sum_w += weight
+            max_norm_i = max(max_norm_i, weight)
+            positions.append(pos)
+        centroid = (sum_x / sum_w, sum_y / sum_w, sum_z / sum_w) if sum_w > 1e-4 else (0.0, 0.0, -1.0 if is_back else 1.0)
+        max_dist = 0.0
+        for pos in positions:
+            d = math.sqrt((centroid[0] - pos[0]) ** 2 + (centroid[1] - pos[1]) ** 2 + (centroid[2] - pos[2]) ** 2)
+            max_dist = max(max_dist, d)
+        spread = clamp(max(0.38, max_dist + 0.25), 0.38, 1.0)
+        self.emit_kinetic(centroid, clamp(max_norm_i / 100.0, 0.0, 1.0), sharpness=0.75, base_freq_hz=150.0,
+                          decay_ms=70.0, spread_radius=spread, bus=BUS_CRITICAL_IMPACT, zone=ZONE_TORSO,
+                          effect_hash=h, label=key)
+
+
+def truegear_indices_for_position(position, spread_radius: float) -> list[int]:
+    """Phone sink: TrueGear motors around a TCS point (front 0..19, back 100..119), nearest fallback."""
+    x, y, z = position
+    base = 0 if z >= 0 else 100
+    cands = []
+    for i in range(20):
+        row, col = divmod(i, 4)
+        d = math.sqrt((x - LH_COLS_X[col]) ** 2 + (y - LH_ROWS_Y[row]) ** 2)
+        cands.append((d, base + i))
+    cands.sort()
+    radius = max(0.25, abs(spread_radius))
+    in_range = [idx for d, idx in cands if d <= radius]
+    if not in_range:
+        in_range = [cands[0][1]]
+    return sorted(in_range)[:20]
 
 
 # ----------------------------------------------------------------------------- test vibrations
@@ -599,7 +1638,7 @@ pre#logs{margin:0;font:11px var(--mono);color:#aab2bd;white-space:pre-wrap;max-h
 <body>
 <header>
   <div class="brand"><span id="relayDot" class="dot off"></span>LibreHaptics <b>Phone Relay</b></div>
-  <div id="target" class="target">connecting...</div>
+  <div style="text-align:right"><div id="target" class="target">connecting...</div><div id="route" class="target"></div></div>
 </header>
 <main>
   <section class="card">
@@ -659,6 +1698,9 @@ function render(){
   const t=state.target;
   $('target').textContent = t ? ((t.source==='paired'?'paired: ':'manual: ')+t.name+' ('+t.ip+')') : 'no phone selected - pair one below';
   $('relayDot').className='dot '+(t?'on':'off');
+  const r=state.router;
+  $('route').textContent = r ? ('route: '+(r.route==='librehaptics'?'LibreHaptics UDP '+r.lh_port+' (unified)':'phone'+(r.setting==='auto'?' (no LibreHaptics detected)':''))
+    +(r.bhaptics_ports_bound.length?' · bHaptics ws :'+r.bhaptics_ports_bound.join(','):''):'');
   $('dport').textContent=state.discovery_port;
   const list=$('phones');
   if(!state.phones.length){
@@ -843,6 +1885,16 @@ def main() -> None:
     ap.add_argument("--udp", action="store_true",
                     help="legacy: also forward LH_EventPacket UDP ABI 19800 (phone UDP ingress is loopback-only now)")
     ap.add_argument("--udp-port", type=int, default=LH_UDP_ABI_PORT, help="UDP port on both ends (default 19800)")
+    ap.add_argument("--route", choices=["auto", "phone", "librehaptics"], default="auto",
+                    help="auto: if the LibreHaptics desktop app runs, map events to LH_EventPacket UDP (unified ingress); "
+                         "otherwise relay to the paired phone. phone/librehaptics force one route")
+    ap.add_argument("--lh-host", default="127.0.0.1", help=f"LibreHaptics UDP ingress host (default 127.0.0.1)")
+    ap.add_argument("--lh-port", type=int, default=LH_UDP_PORT,
+                    help=f"LibreHaptics UDP ingress port (default {LH_UDP_PORT})")
+    ap.add_argument("--bhaptics-port", type=int, default=BHAPTICS_PORT,
+                    help=f"bHaptics SDK1 WebSocket ingress port to open on 127.0.0.1 (default {BHAPTICS_PORT}, 0 off)")
+    ap.add_argument("--bhaptics-legacy-port", type=int, default=BHAPTICS_LEGACY_PORT,
+                    help=f"bHaptics legacy WebSocket port (default {BHAPTICS_LEGACY_PORT}, 0 off)")
     args = ap.parse_args()
 
     manual_phone = args.phone.strip() if args.phone else None
@@ -854,6 +1906,15 @@ def main() -> None:
                        args.discovery_port, args.control_port, manual_phone, manual_key)
     if state.paired:
         state.log(f"loaded {len(state.paired)} paired phone(s) from {os.path.basename(args.store)}")
+
+    router = UnifiedRouter(state, args.route, args.lh_host, args.lh_port,
+                           args.bhaptics_port if args.bhaptics_port != 0 else None,
+                           args.bhaptics_legacy_port if args.bhaptics_legacy_port else None,
+                           args.listen_port)
+    state.router = router
+    router.start()
+    if args.route != "auto":
+        state.log(f"[route] forced route: {args.route}")
 
     stop = threading.Event()
     threading.Thread(target=discovery_loop, args=(state, stop), daemon=True, name="discovery").start()

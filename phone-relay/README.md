@@ -191,7 +191,49 @@ the TCP relay and its control panel:
   the relay's own 127.0.0.1:18233 port, so they exercise key injection + forwarding +
   phone emulator end-to-end and report refusal (e.g. 401) back to the UI.
 - Flags: `--ui-port`, `--no-ui`, `--discovery-port`, `--control-port`, `--store`,
-  `--listen-port`, `--phone-port`, legacy `[phone] [--key]` and `--udp`.
+  `--listen-port`, `--phone-port`, `--route auto|phone|librehaptics`, `--lh-host`, `--lh-port`,
+  `--bhaptics-port`, `--bhaptics-legacy-port`, legacy `[phone] [--key]` and `--udp`.
+
+## Unified route: LibreHaptics desktop + bHaptics bridge
+
+Default `--route auto`: the relay scans for a running LibreHaptics desktop process every
+3 s (`LibreHaptics.exe` on Windows via tasklist; Linux /proc comm+cmdline; pgrep elsewhere).
+
+- **LibreHaptics running** — every protocol event is mapped into the native 64-byte
+  `LH_EventPacket` (ABI v1.1) and sent over UDP to `127.0.0.1:19800`, the same unified
+  ingress VR mods use. Web UI header shows `route: LibreHaptics UDP 19800 (unified)`.
+  - TrueGear WS ingress (18233) becomes a real WS server here: `play_no_registered` /
+    `play_effect_by_content` (Shake mass centroid over the 5×4 front/back grid with the same
+    spread / sharpness / 140 Hz rules as `VirtualTrueGearServer`), `play` /
+    `play_effect_by_uuid` (registered effects), `register`, `seek_by_uuid` /
+    `pre_seek_effect` (synthetic fallback effect), `ping`/`status`, `stop`/`stop_all` →
+    LH `StopByHash` control frames for tracked effect hashes.
+  - bHaptics SDK1 WS ingress opened on `127.0.0.1:15881` and `:14801` (plus plain HTTP
+    device status): device presence spoofed, `Register` + `Submit` `dot` (weighted centroid
+    over the X40 4×5 grid; head / hands / arms / feet zones like `VirtualBhapticsServer`),
+    `path` (one packet per point), `key`/`submitRegistered` (uses the spatial hints derived
+    from the registered `.tact` project), SDK2 `Play`, `Stop`/`StopAll`/`IsPlaying`/
+    `Command`/`GetDeviceList`.
+  - Byte-level parity: `lh_kinetic_packet` produces the same 64 bytes as
+    `LH_EventPacket.CreateKinetic` (only `sequence_id` differs) and `lh_stop_packet` matches
+    `CreateStopByHash(asControlPacket:true)`; FNV-1a hashes match the C# control vectors
+    (`Flashlight` 0xE7060113, `Shotgun2x` 0x850757E7).
+- **LibreHaptics not running** — old behavior: 18233 is a transparent WS proxy to the paired
+  phone (X-LH-Key injected). bHaptics events are translated into a TrueGear
+  `play_effect_by_content` Shake effect around the nearest vest motors and sent to the
+  phone as well, so bHaptics mods still work without LibreHaptics.
+- Force one route with `--route phone` or `--route librehaptics`; endpoint overrides:
+  `--lh-host`, `--lh-port`, `--bhaptics-port`, `--bhaptics-legacy-port` (0 disables).
+- Conflicts: when LibreHaptics runs with its own TrueGear emulator enabled it holds 18233
+  and the relay cannot bind — disable that emulator while the relay is the ingress. If
+  LibreHaptics's own bHaptics emulator already holds 15881/14801, the relay logs the port
+  as busy and leaves it to LibreHaptics.
+- Limitations: TrueGear `Electrical`/EMS tracks become LH Kinetic packets at the arm zones
+  (EMS current cannot travel through the UDP ingress — C# carries `EmsFrameParameters`
+  only in-process); `play_effect_by_uuid` for vendor assets that were never registered
+  returns a generic synthetic effect; bHaptics SDK2 (TLS 15882) is not emulated; registered
+  `.tact` key playback approximates the original ADSR scheduler (spatial hints + layer
+  freq/decay + path keyframe timing, intensity passed as energy, duration → `decay_ms`).
 
 ## UI on the phone (0.5.11)
 
@@ -246,6 +288,17 @@ targetSdk 34, versionName 0.5.11 / versionCode 9, label "LibreHaptics Phone Rela
 
 ## Verification status
 
+- Verified (PC relay unified route): LH packet builder byte-identical to C#
+  `LH_EventPacket.CreateKinetic` / `CreateStopByHash` on fixed inputs; FNV-1a control
+  vectors match. Real LibreHaptics `LoomLiteEngine` + `UdpEventReceiver` scratch harness
+  (13/13 PASS): relay `--route librehaptics`, TrueGear WS client sends
+  `play_effect_by_content` [2,3] → front-right actuators 2/3 peak gain 0.55; bHaptics WS
+  client `Submit dot VestBack[0]@100` → back-left actuator 20 peak gain 0.95; ping /
+  seek_by_uuid fallback / stop_all / IsPlaying / Command DeviceList / turnOff answers all
+  correct. bHaptics → phone route (9/9 PASS): dot VestFront[2,3]@100 arrives as TrueGear
+  Shake on motors {2,3}, intensity 100, end_time 70, with X-LH-Key; turnOffAll → stop_all;
+  phone-mode TrueGear proxy still 12/12 (old e2e). Auto detection verified with a dummy
+  process named LibreHaptics.exe (auto route → librehaptics; no process → phone).
 - Verified (0.5.11): Android Release build 0/0; aapt2 versionName 0.5.11 / versionCode 9.
   Pairing fix + 3-option picker: 800 generated keys all yield exactly 512-char public
   hex (27 with a legitimate zero top nibble); C#<->Python fixed-vector interop still
@@ -282,6 +335,10 @@ targetSdk 34, versionName 0.5.11 / versionCode 9, label "LibreHaptics Phone Rela
   against a fake upstream; `IsAuthorizedRequest` tested via reflection harness (loopback
   bypass, missing/wrong/right header, query param, case-insensitivity, fail-closed with
   empty key).
+- PC route: auto-detection scans process names, so a LibreHaptics launched via `dotnet run`
+  (dotnet.exe host) is not recognized - use `--route librehaptics`. Real-desktop end-to-end
+  (actual LibreHaptics GUI + relay + game) is untested; the Loom engine harness covers the UDP
+  packet path. bHaptics SDK2/TLS and registered key-timing fidelity are best-effort.
 - Not verified on hardware: no phone/vest attached, BLE pairing, LAN connectivity, idle
   auto-stop firing with screen off, UI rendering/rotation on a phone, Quest rendering of the
   restored UI.
