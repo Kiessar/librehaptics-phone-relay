@@ -115,6 +115,20 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty] private string _ingressBindAddress = "127.0.0.1";
     [ObservableProperty] private bool _exposeIngressOnLan;
 
+    // --- UX round: at-a-glance headline (USER) + extra diagnostics (DEV) ---
+    private bool _serviceOnline;
+    private bool _killSwitchEngaged;
+    private DateTime _rateWindowUtc = DateTime.MinValue;
+    private long _rateWindowPackets;
+
+    [ObservableProperty] private string _userHeadlineText = "Starting up…";
+    [ObservableProperty] private IBrush _userHeadlineBrush = UiPalette.StatusDisconnected;
+    [ObservableProperty] private string _userStatusHintText = string.Empty;
+    [ObservableProperty] private string _eventRateText = "0 evt/min";
+    [ObservableProperty] private string _pcLinkDebugText = "PC link: WAITING";
+    [ObservableProperty] private string _emulatorSummaryText = string.Empty;
+    [ObservableProperty] private string _debugFeedbackText = string.Empty;
+
     // --- Desktop behavior settings ---
     [ObservableProperty] private bool _minimizeToTrayOnClose = true;
     [ObservableProperty] private bool _startMinimized;
@@ -226,7 +240,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         KillSwitchActive ||
         InstalledDevices.Any(d => d.Kind is DeviceModuleKind.TrueGearBle or DeviceModuleKind.OwoUdp);
 
-    public string KillSwitchButtonText => KillSwitchActive ? "START" : "STOP";
+    public string KillSwitchButtonText => IsDeveloperView
+        ? (KillSwitchActive ? "START" : "STOP")
+        : (KillSwitchActive ? "RESUME" : "STOP HAPTICS");
 
     private static readonly IReadOnlyList<(DeviceModuleKind Kind, string Name, string Subtitle, string Badge, bool IsComingSoon)> AllDeviceCatalog =
     [
@@ -311,6 +327,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     {
         OnPropertyChanged(nameof(IsUserView));
         OnPropertyChanged(nameof(ViewModeBadgeText));
+        OnPropertyChanged(nameof(KillSwitchButtonText));
+        UpdateUserHeadline();
     }
 
     [RelayCommand]
@@ -350,7 +368,43 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
         LastEventText = _lastPacketUtc == DateTime.MinValue
             ? "no events yet"
-            : $"last event {(now - _lastPacketUtc).TotalSeconds:0.0} s ago · {ReceivedPackets} total";
+            : $"last event {(now - _lastPacketUtc).TotalSeconds:0.0} s ago";
+
+        // Events-per-minute over a 3 s window (DEV diagnostics).
+        if (_rateWindowUtc == DateTime.MinValue)
+        {
+            _rateWindowUtc = now;
+            _rateWindowPackets = ReceivedPackets;
+        }
+        else if ((now - _rateWindowUtc).TotalSeconds >= 3.0)
+        {
+            double elapsed = (now - _rateWindowUtc).TotalSeconds;
+            double perMin = (ReceivedPackets - _rateWindowPackets) * 60.0 / elapsed;
+            EventRateText = perMin < 0.05 ? "0 evt/min" : $"{perMin:0.#} evt/min";
+            _rateWindowUtc = now;
+            _rateWindowPackets = ReceivedPackets;
+        }
+        PcLinkDebugText = $"PC link: {EventLinkStatusText} · {EventRateText} · {LastEventText}";
+        UpdateUserHeadline();
+    }
+
+    /// <summary>One glanceable sentence + next step for the simple USER view.</summary>
+    private void UpdateUserHeadline()
+    {
+        (string text, string hint, IBrush brush) = _killSwitchEngaged
+            ? ("Haptics stopped", "Kill switch is on — press RESUME in the top bar to allow output.", UiPalette.StatusWarning)
+            : !_serviceOnline
+                ? ("Engine offline", "The haptics engine is not running — open DEV view or check SETTINGS.", UiPalette.StatusDisconnected)
+                : IsReceivingEvents && IsVestConnected
+                    ? ("Live — haptics are going to the vest", "Events are arriving from the PC and the vest is connected.", UiPalette.StatusConnected)
+                    : IsReceivingEvents
+                        ? ("Events arriving — vest not connected", "Connect the vest with the button in the VEST card.", UiPalette.StatusWarning)
+                        : IsVestConnected
+                            ? ("Vest connected — waiting for the PC", "Start a game or mod on the PC and run the relay shown in FROM YOUR PC.", UiPalette.StatusConnected)
+                            : ("Idle — nothing connected yet", "Connect the vest, then start the PC relay (or run TEST in DEV view).", UiPalette.StatusDisconnected);
+        UserHeadlineText = text;
+        UserStatusHintText = hint;
+        UserHeadlineBrush = brush;
     }
 
     private void UpdateNetworkStatus()
@@ -366,9 +420,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             NetworkStatusText =
                 $"LAN IP: {ipText} · bind {bind} · TrueGear ws :{_cfgTrueGearPort} · UDP ABI :{_cfgUdpPort}";
             UserEndpointText = $"ws://{ip ?? "<phone-ip>"}:{_cfgTrueGearPort}";
-            UserRelayHintText = (ip is null
-                ? "Connect the phone to WiFi, then start on the PC: "
-                : $"On the PC: python truegear_relay.py {ip}") + $"  (+ --udp for UDP :{_cfgUdpPort})";
+            UserRelayHintText = ip is null
+                ? $"Connect the phone to WiFi first, then run on the PC: python truegear_relay.py <phone-ip>  (add --udp for raw UDP :{_cfgUdpPort})"
+                : $"Run on the PC: python truegear_relay.py {ip}  (add --udp for raw UDP :{_cfgUdpPort})";
         }
         else
         {
@@ -378,6 +432,37 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             UserRelayHintText = "The emulator sockets are bound to loopback only.";
         }
     }
+
+    private string BuildEmulatorSummary()
+    {
+        return $"Emulators: TrueGear {(EnableTrueGearEmulator ? "ON" : "OFF")} ws :{_cfgTrueGearPort}" +
+               $" · UDP ABI :{_cfgUdpPort}" +
+               $" · bHaptics {(EnableBhapticsEmulator ? "ON" : "OFF")}" +
+               $" · OWO {(EnableOwoEmulator ? "ON" : "OFF")}" +
+               $" · CS2 GSI {(EnableCs2GsiBridge ? "ON" : "OFF")}" +
+               $" · LAN bind {(ExposeIngressOnLan ? "ON" : "OFF")} ({IngressBindAddress})";
+    }
+
+    /// <summary>Multi-line snapshot for copy/paste into a bug report (DEV -> DEBUG -> COPY DIAGNOSTICS).</summary>
+    public string BuildDiagnosticsText()
+    {
+        var sb = new System.Text.StringBuilder(640);
+        sb.AppendLine($"LibreHaptics Phone Relay {AppVersionText} · {PlatformBadgeText} · {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
+        sb.AppendLine($"Service: {ServiceBadgeText} · Kill switch: {(KillSwitchActive ? "ENGAGED" : "off")}");
+        sb.AppendLine($"Clock: {ClockStatusText} · Voices: {ActiveVoices}");
+        sb.AppendLine(UdpStatusText);
+        sb.AppendLine(BleDiagnosticsText);
+        sb.AppendLine(NetworkStatusText);
+        sb.AppendLine(PcLinkDebugText);
+        sb.AppendLine($"{VestLinkStatusText} · {VestBatteryText}");
+        sb.AppendLine(EmulatorSummaryText);
+        sb.AppendLine($"Safety: {SafetySummaryText} · Peak EMS Q: {PeakChargeUc:F2} µC");
+        sb.AppendLine(string.IsNullOrWhiteSpace(ErrorBanner) ? "Errors: (none)" : $"Errors: {ErrorBanner}");
+        foreach (var w in EmulatorPortWarnings) sb.AppendLine($"Port warning: {w}");
+        return sb.ToString().TrimEnd();
+    }
+
+    public void MarkDiagnosticsCopied() => DebugFeedbackText = $"Diagnostics copied {DateTime.Now:HH:mm:ss}";
 
     private static (string? Ip, string Iface) GetLanEndpoint()
     {
@@ -571,6 +656,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         _cfgTrueGearPort = cfg.VirtualTrueGearListenPort > 0 ? cfg.VirtualTrueGearListenPort : 18233;
         _cfgUdpPort = cfg.LocalUdpEventPort > 0 ? cfg.LocalUdpEventPort : 19800;
         UpdateNetworkStatus();
+        EmulatorSummaryText = BuildEmulatorSummary();
     }
 
     private static List<string> InferLegacyModules(PlayerConfig cfg)
@@ -609,6 +695,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         ReceivedPackets = dto.ReceivedPackets;
         PeakChargeUc = dto.PeakChargeUc;
         KillSwitchActive = dto.KillSwitchActive;
+        _serviceOnline = dto.EngineRunning;
+        _killSwitchEngaged = dto.KillSwitchActive;
 
         ClockStatusText = $"{dto.ClockMode} ({dto.ClockFrequencyHz} Hz)";
         ShmStatusText = dto.ShmReady
@@ -1074,6 +1162,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         cfg.EnableOwoEmulator = EnableOwoEmulator;
         cfg.EnableCs2GsiBridge = EnableCs2GsiBridge;
         cfg.IngressBindAddress = ExposeIngressOnLan ? "0.0.0.0" : "127.0.0.1";
+        EmulatorSummaryText = BuildEmulatorSummary();
 
         AudioToHaptics.WriteToConfig(cfg);
 

@@ -20,7 +20,8 @@
             <Border Background="{StaticResource LhAccent}"
                     CornerRadius="0"
                     Padding="6,2"
-                    VerticalAlignment="Center">
+                    VerticalAlignment="Center"
+                    IsVisible="{Binding IsDeveloperView}">
               <TextBlock Text="{Binding PlatformBadgeText}"
                          FontSize="10"
                          FontWeight="Bold"
@@ -52,8 +53,9 @@
                 Command="{Binding ShowDeveloperViewCommand}" Padding="10,4" FontSize="10" />
       </StackPanel>
 
-      <!-- Right: Sharp Telemetry Strip (square LED) -->
+      <!-- Right: Sharp Telemetry Strip (square LED) - DEV view only -->
       <Border Grid.Column="2"
+              IsVisible="{Binding IsDeveloperView}"
               Background="{StaticResource LhBgCard}"
               BorderBrush="{StaticResource LhBorderSubtle}"
               BorderThickness="1"
@@ -67,6 +69,13 @@
                      FontFamily="monospace"
                      Foreground="{StaticResource LhTextSecondary}"
                      VerticalAlignment="Center" />
+          <TextBlock Text="|" Foreground="{StaticResource LhBorderStrong}" FontSize="11" />
+          <Rectangle Width="7" Height="7" Fill="{Binding EventLinkBrush}" VerticalAlignment="Center" />
+          <TextBlock Text="PC" FontSize="10" FontFamily="monospace"
+                     Foreground="{StaticResource LhTextMuted}" VerticalAlignment="Center" />
+          <Rectangle Width="7" Height="7" Fill="{Binding VestLinkBrush}" VerticalAlignment="Center" />
+          <TextBlock Text="VEST" FontSize="10" FontFamily="monospace"
+                     Foreground="{StaticResource LhTextMuted}" VerticalAlignment="Center" />
           <TextBlock Text="|"
                      IsVisible="{Binding HasActiveGame}"
                      Foreground="{StaticResource LhBorderStrong}"
@@ -98,7 +107,7 @@
               Classes.lh-btn-start-resume="{Binding KillSwitchActive}"
               Content="{Binding KillSwitchButtonText}"
               Command="{Binding ToggleKillSwitchCommand}"
-              MinWidth="84"
+              MinWidth="104"
               VerticalAlignment="Center" />
 
     </Grid>
