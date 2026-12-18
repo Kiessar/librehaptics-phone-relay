@@ -48,7 +48,7 @@ DISCOVERY_PORT = 19877
 CONTROL_PORT = 18234
 UI_PORT = 18290
 PROTOCOL = "lhrelay1"
-RELAY_VERSION = "0.5.19"
+RELAY_VERSION = "0.5.20"
 MAX_HTTP_HEADER = 32768
 DISCOVERY_FRESH_SECONDS = 8.0
 
@@ -1815,8 +1815,7 @@ function render(){
   $('target').textContent = t ? ((t.source==='paired'?'paired: ':'manual: ')+t.name+' ('+t.ip+')') : 'no phone selected - pair one below';
   $('relayDot').className='dot '+(t?'on':'off');
   const r=state.router;
-  $('route').textContent = r ? ('route: '+(r.route==='librehaptics'?'LibreHaptics UDP '+r.lh_port+' (unified)':'phone'+(r.setting==='auto'?' (no LibreHaptics detected)':''))
-    +(r.bhaptics_ports_bound.length?' · bHaptics ws :'+r.bhaptics_ports_bound.join(','):''):'');
+  $('route').textContent = r ? ('route: '+(r.route==='librehaptics'?'LibreHaptics UDP '+r.lh_port+' (unified)':'phone'+(r.setting==='auto'?' (no LibreHaptics detected)':''))+(r.bhaptics_ports_bound.length?' · bHaptics ws :'+r.bhaptics_ports_bound.join(','):'')) : '';
   $('dport').textContent=state.discovery_port;
   const list=$('phones');
   if(!state.phones.length){
