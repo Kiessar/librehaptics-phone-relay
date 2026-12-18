@@ -88,19 +88,10 @@ public sealed class RelayPairingServer : IDisposable
             _cts = new CancellationTokenSource();
             try
             {
-                TcpListener listener;
-                try
-                {
-                    // Dual-stack listener: pairs with the PC relay over IPv4 or IPv6.
-                    listener = new TcpListener(IPAddress.IPv6Any, LoomRelayProtocol.ControlPort);
-                    listener.Server.DualMode = true;
-                    listener.Start();
-                }
-                catch
-                {
-                    listener = new TcpListener(IPAddress.Any, LoomRelayProtocol.ControlPort);
-                    listener.Start();
-                }
+                // Discovery is IPv4 broadcast, so the pairing channel is IPv4 too: no
+                // dual-stack wildcard behaviour differences between Windows and Android.
+                var listener = new TcpListener(IPAddress.Any, LoomRelayProtocol.ControlPort);
+                listener.Start();
                 _listener = listener;
             }
             catch

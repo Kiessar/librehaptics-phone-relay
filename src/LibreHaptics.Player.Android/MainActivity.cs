@@ -611,7 +611,7 @@ public sealed class MainActivity : AvaloniaMainActivity<App>, IPlatformHost, ILo
         catch
         {
         }
-        return "v0.5.15";
+        return "v0.5.17";
     }
 
     private void EnsureLoomServiceStarted()

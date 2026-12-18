@@ -755,10 +755,10 @@ public sealed class LoomRuntimeHost : IDisposable
     {
         if (!IPAddress.TryParse(cfg.IngressBindAddress?.Trim(), out var ip))
             return IPAddress.Loopback;
-        // Phone relay LAN exposure: "0.0.0.0" / "::" means all interfaces. Bind IPv6Any with
-        // DualMode so one accepted listener serves both IPv4 and IPv6 clients.
+        // Phone relay LAN exposure: any wildcard means all IPv4 interfaces. Discovery is IPv4
+        // broadcast only, so the ingress listener stays IPv4 (no dual-stack wildcard on Android).
         if (ip.Equals(IPAddress.Any) || ip.Equals(IPAddress.IPv6Any))
-            return IPAddress.IPv6Any;
+            return IPAddress.Any;
         return ip;
     }
 
@@ -945,9 +945,12 @@ public sealed class LoomRuntimeHost : IDisposable
         }
         else
         {
+            // Dispose the old listener BEFORE rebinding: on a bind/key change (PC link on, or a
+            // pairing key exchange) the port is the same, and deferring disposal to toDispose
+            // made Start() fail with AddressAlreadyInUse -> no WS listener at all.
             if (_trueGearServer != null)
             {
-                toDispose.Add(_trueGearServer);
+                try { _trueGearServer.Dispose(); } catch { }
                 _trueGearServer = null;
             }
             _trueGearPort = -1;

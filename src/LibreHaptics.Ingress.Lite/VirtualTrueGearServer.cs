@@ -66,11 +66,6 @@ public sealed class VirtualTrueGearServer : IDisposable
         {
             listener = new TcpListener(_bindAddress, _listenPort);
             listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
-            if (_bindAddress.AddressFamily == AddressFamily.InterNetworkV6)
-            {
-                // Dual-stack: accepts IPv4 (as ::ffff:a.b.c.d) and IPv6 on the same socket.
-                try { listener.Server.DualMode = true; } catch { }
-            }
             listener.Start();
             _listener = listener;
             _cts = cts;

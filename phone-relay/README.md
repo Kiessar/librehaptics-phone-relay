@@ -86,7 +86,7 @@ Ports (mirrored in `src/LibreHaptics.Player.Core/LoomRelayProtocol.cs` and
   Sent as IPv4 broadcast only (255.255.255.255 + directed subnet broadcasts); no IPv6
   multicast and no IPv6 address field in the beacon. No IP address needs to be typed
   anywhere.
-- TCP 18234 — phone pairing channel (dual-stack listener: IPv4 + IPv6; listens only while
+- TCP 18234 — phone pairing channel (IPv4 listener; listens only while
   the PC link is on).
 - TCP 127.0.0.1:18290 — PC web UI (loopback only, python relay; `--ui-port`).
 - TCP 127.0.0.1:18233 — TrueGear WS port the PC relay serves to mods (unchanged).
@@ -94,8 +94,8 @@ Ports (mirrored in `src/LibreHaptics.Player.Core/LoomRelayProtocol.cs` and
 Flow:
 
 1. Phone: USER view ⇒ ENABLE PC LINK (or SETTINGS ⇒ PC relay checkbox + SAVE & APPLY).
-   The app binds the TrueGear WS ingress dual-stack (IPv6Any with DualMode: IPv4 + IPv6 on
-   the same socket), starts the beacon + pairing listener
+   The app binds the TrueGear WS ingress on IPv4 0.0.0.0 (discovery is IPv4-only), starts
+   the beacon + pairing listener
    and shows the endpoint. TURN OFF PC LINK stops both and returns to loopback.
 2. PC: `python truegear_relay.py` (no arguments) and open http://127.0.0.1:18290.
    The web UI lists the phone from its beacon (name, IP, ONLINE, key set/paired badges).
@@ -242,7 +242,7 @@ Default `--route auto`: the relay scans for a running LibreHaptics desktop proce
   `.tact` key playback approximates the original ADSR scheduler (spatial hints + layer
   freq/decay + path keyframe timing, intensity passed as energy, duration → `decay_ms`).
 
-## UI on the phone (0.5.15)
+## UI on the phone (0.5.17)
 
 - Opens in USER view: colour-coded headline strip + pulsing dot while events arrive, three
   cards — EVENTS FROM PC (RECEIVING / WAITING / IDLE, count, last-event age), VEST (link +
@@ -254,6 +254,15 @@ Default `--route auto`: the relay scans for a running LibreHaptics desktop proce
   candidate numbers, client · IP and CANCEL; the headline also reads "PC wants to pair —
   pick the matching number".
 - Portrait/narrow layout: below 640 DIPs width the three state cards (EVENTS FROM PC, VEST, FROM YOUR PC) switch from 3 side-by-side columns to a vertical stack (EVENTS -> VEST -> FROM YOUR PC), and the battery footer turns vertical; re-evaluated on every SizeChanged (rotation).
+- 0.5.16/0.5.17 connection fixes: (1) phone TrueGear WS and pairing listeners are IPv4-only
+  again (discovery is IPv4 broadcast; the dual-stack IPv6Any wildcard was removed from
+  ResolveIngressBindAddress / RelayPairingServer / VirtualTrueGearServer). (2) LoomRuntimeHost
+  now DISPOSES the old VirtualTrueGearServer before rebinding on a bind/key change. Before,
+  the old listener stayed on port 18233 while the new one tried to bind the same port
+  (deferred disposal): on Linux/Android the bind failed, leaving NO WS listener after
+  enabling PC link or exchanging a pairing key - phone was discovered, but PC could never
+  connect. (3) verify harness rebindtest: Initialize -> ReloadConfig with a new
+  IngressAccessKey keeps a listener answering 101 after the rebind.
 - 0.5.15 status fixes: the service only broadcast a status when the snapshot CHANGED, so the
   UI's 2.5 s watchdog declared it OFFLINE 1-2 s after START SERVICE even while the service
   and BLE vest were healthy. Status snapshots are now re-sent at least once per second
@@ -285,14 +294,14 @@ Default `--route auto`: the relay scans for a running LibreHaptics desktop proce
 workload in `E:/dev/android-toolchain`, JDK 17, Android SDK 34; signing
 `E:/dev/librehaptics-phone/keys/phone-relay.keystore`).
 
-Built 2026-12-18: `dist/librehaptics-phone-relay-0.5.15.apk` (17.6 MB, arm64-v8a, minSdk 29,
-targetSdk 34, versionName 0.5.15 / versionCode 13, label "LibreHaptics Phone Relay", launchable
+Built 2026-12-18: `dist/librehaptics-phone-relay-0.5.17.apk` (17.6 MB, arm64-v8a, minSdk 29,
+targetSdk 34, versionName 0.5.17 / versionCode 15, label "LibreHaptics Phone Relay", launchable
 `org.librehaptics.player.android.MainActivity`, ApplicationId `org.librehaptics.player.phone`,
 0 warnings / 0 errors).
 
 ## Use
 
-1. Install `dist/librehaptics-phone-relay-0.5.15.apk` (adb install -r or copy to phone).
+1. Install `dist/librehaptics-phone-relay-0.5.17.apk` (adb install -r or copy to phone).
    Note: activity name changed (Quest -> Android) in 0.5.8 so an older home-screen shortcut
    is stale; the app updates in place because ApplicationId + signing key are unchanged.
 2. Start the app, pair the TrueGear vest (USER view CONNECT BLE, or DEV sidebar), tap
@@ -316,16 +325,17 @@ targetSdk 34, versionName 0.5.15 / versionCode 13, label "LibreHaptics Phone Rel
   two rows with all six visible, sidebar replaced by HARDWARE tab, TEST picker full-width
   above parameters, DEBUG/SETTINGS stack, no horizontal overflow or clipping. Preview
   harness lives at scratch/uipreview (not in repo).
-- Verified (IPv6 TCP, 0.5.12; discovery reverted to IPv4 in 0.5.14): dual-stack C# listeners
-  on net8 (`RelayPairingServer` IPv6Any DualMode) accepted pairing from IPv4 (mapped
-  loopback) and IPv6 ::1 with matching proof/key (12/12 + IPv6 check); `VirtualTrueGearServer`
-  answered 101 to both `127.0.0.1` and `::1` without key. PC relay IPv6 WS target test over
-  `::1` passed 9/9 while IPv6 beacon discovery existed; the IPv6 beacon send/listen was
-  removed again on request in 0.5.14. IPv4 regressions after removal: relay e2e 12/12,
-  bHaptics 9/9, LibreHaptics route 13/13.
-- Verified (0.5.15): Android Release build 0/0; aapt2 versionName 0.5.15 / versionCode 13.
-  Heartbeat logic is code-level (service broadcasts at most 1 s apart); not yet observed on
-  a phone. 0.5.14: build 0/0, versionName 0.5.14 / versionCode 12.
+- IPv6 history: TCP dual-stack and IPv6 beacon discovery were built in 0.5.12 and tested on
+  net8/`::1` only (9/9 + 12/12), then removed on request: IPv6 beacon in 0.5.14, and phone
+  IPv4-only listeners in 0.5.16. No IPv6 remains in the phone listeners or beacon. IPv4
+  regressions after removal: relay e2e 12/12, bHaptics 9/9, LibreHaptics route 13/13.
+- Verified (0.5.17): Android Release build 0/0; aapt2 versionName 0.5.17 / versionCode 15.
+  net8 harness `rebindtest` (scratch): LoomRuntimeHost Initialize with key keyone1234,
+  TrueGear WS answered 101 on 127.0.0.1:18261; ReloadConfig with key keytwo5678 answered
+  101 again. Note Windows allows the old+new bind via SO_REUSEADDR, so the pre-fix bug
+  does not reproduce on Windows; Linux/Android reject the second bind with EADDRINUSE.
+  0.5.15 heartbeat: code-level only (service broadcasts at most 1 s apart), confirmed by
+  user that the badge now stays green. 0.5.14/0.5.16: build 0/0.
 - Verified (PC relay unified route): LH packet builder byte-identical to C#
   `LH_EventPacket.CreateKinetic` / `CreateStopByHash` on fixed inputs; FNV-1a control
   vectors match. Real LibreHaptics `LoomLiteEngine` + `UdpEventReceiver` scratch harness
@@ -377,10 +387,10 @@ targetSdk 34, versionName 0.5.15 / versionCode 13, label "LibreHaptics Phone Rel
   (dotnet.exe host) is not recognized - use `--route librehaptics`. Real-desktop end-to-end
   (actual LibreHaptics GUI + relay + game) is untested; the Loom engine harness covers the UDP
   packet path. bHaptics SDK2/TLS and registered key-timing fidelity are best-effort.
-- IPv6 over a real WiFi LAN is untested: dual-stack Android listeners were compiled and
-  verified on desktop net8, not on a phone; IPv6 discovery is intentionally off (beacon is
-  IPv4 broadcast only). Local LibreHaptics UDP ingress, bHaptics ports and the web UI remain
-  IPv4 loopback (only `--lh-host` accepts IPv6 if upstream is changed to listen there).
+- IPv6 is intentionally off: beacon is IPv4 broadcast only, phone listeners are IPv4, and
+  PC relay discovery is IPv4 (manual `--phone` / `--lh-host` still pass IPv6 literals through
+  the relay's TCP/UDP helpers). Local LibreHaptics UDP ingress, bHaptics ports and the web UI
+  remain IPv4 loopback.
 - Not verified on hardware: no phone/vest attached while writing this, BLE pairing, LAN
   connectivity, idle auto-stop firing with screen off, UI rendering/rotation on a phone,
   Quest rendering of the restored UI. Phone-side START SERVICE failure is unconfirmed at
