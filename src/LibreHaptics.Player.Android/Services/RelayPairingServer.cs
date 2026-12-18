@@ -19,6 +19,8 @@ public sealed class RelayPairingServer : IDisposable
     private readonly Action _onPromptChanged;
     private readonly Action? _onHeartbeat;
     private readonly Func<string?>? _accessKeyProvider;
+    private readonly Action? _onReleaseVest;
+    private readonly Func<Dictionary<string, object?>?>? _telemetryProvider;
     private readonly object _lock = new();
     private TcpListener? _listener;
     private CancellationTokenSource? _cts;
@@ -38,12 +40,15 @@ public sealed class RelayPairingServer : IDisposable
     /// <param name="onKeyEstablished">Called with the derived access key after the user accepted (persist + reload).</param>
     /// <param name="onPromptChanged">Called when a prompt appears or disappears (broadcast status).</param>
     public RelayPairingServer(Action<string> onKeyEstablished, Action onPromptChanged,
-        Action? onHeartbeat = null, Func<string?>? accessKeyProvider = null)
+        Action? onHeartbeat = null, Func<string?>? accessKeyProvider = null,
+        Action? onReleaseVest = null, Func<Dictionary<string, object?>?>? telemetryProvider = null)
     {
         _onKeyEstablished = onKeyEstablished;
         _onPromptChanged = onPromptChanged;
         _onHeartbeat = onHeartbeat;
         _accessKeyProvider = accessKeyProvider;
+        _onReleaseVest = onReleaseVest;
+        _telemetryProvider = telemetryProvider;
     }
 
     /// <summary>
@@ -199,18 +204,33 @@ public sealed class RelayPairingServer : IDisposable
                 {
                     string expectedKey = _accessKeyProvider?.Invoke() ?? string.Empty;
                     string sentKey = GetString(root, "key").Trim();
-                    if (expectedKey.Length > 0)
+                    if (!KeyMatches(expectedKey, sentKey))
                     {
-                        byte[] a = Encoding.UTF8.GetBytes(expectedKey);
-                        byte[] b = Encoding.UTF8.GetBytes(sentKey);
-                        if (a.Length != b.Length || !CryptographicOperations.FixedTimeEquals(a, b))
-                        {
-                            SendLine(stream, "{\"op\":\"keepalive_ack\",\"status\":\"unauthorized\"}");
-                            return;
-                        }
+                        SendLine(stream, "{\"op\":\"keepalive_ack\",\"status\":\"unauthorized\"}");
+                        return;
                     }
                     _onHeartbeat?.Invoke();
-                    SendLine(stream, "{\"op\":\"keepalive_ack\",\"status\":\"ok\"}");
+                    var ack = new Dictionary<string, object?> { ["op"] = "keepalive_ack", ["status"] = "ok" };
+                    var telemetry = _telemetryProvider?.Invoke();
+                    if (telemetry != null)
+                    {
+                        foreach (var kv in telemetry) ack[kv.Key] = kv.Value;
+                    }
+                    SendLine(stream, JsonSerializer.Serialize(ack));
+                    return;
+                }
+                if (op == "release_vest")
+                {
+                    string expectedKey = _accessKeyProvider?.Invoke() ?? string.Empty;
+                    string sentKey = GetString(root, "key").Trim();
+                    if (expectedKey.Length == 0 || !KeyMatches(expectedKey, sentKey))
+                    {
+                        SendLine(stream, "{\"op\":\"release_ack\",\"status\":\"unauthorized\"}");
+                        return;
+                    }
+                    _onHeartbeat?.Invoke();
+                    _onReleaseVest?.Invoke();
+                    SendLine(stream, "{\"op\":\"release_ack\",\"status\":\"ok\"}");
                     return;
                 }
                 if (op != "pair_begin" && op != "pair")
@@ -298,7 +318,15 @@ public sealed class RelayPairingServer : IDisposable
         "{\"op\":\"pair_result\",\"proto\":\"" + LoomRelayProtocol.ProtocolName +
         "\",\"status\":\"" + status + "\",\"pub\":\"" + pub + "\",\"proof\":\"" + proof + "\"}";
 
-    private static string GetString(JsonElement root, string name)
+    private static bool KeyMatches(string expectedKey, string sentKey)
+    {
+        if (expectedKey.Length == 0) return true;
+        byte[] a = Encoding.UTF8.GetBytes(expectedKey);
+        byte[] b = Encoding.UTF8.GetBytes(sentKey);
+        return a.Length == b.Length && CryptographicOperations.FixedTimeEquals(a, b);
+    }
+
+    private static string? GetString(JsonElement root, string name)
     {
         if (root.TryGetProperty(name, out JsonElement e) && e.ValueKind == JsonValueKind.String)
             return e.GetString() ?? string.Empty;

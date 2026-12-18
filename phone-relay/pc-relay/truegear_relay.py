@@ -48,7 +48,7 @@ DISCOVERY_PORT = 19877
 CONTROL_PORT = 18234
 UI_PORT = 18290
 PROTOCOL = "lhrelay1"
-RELAY_VERSION = "0.5.21"
+RELAY_VERSION = "0.5.23"
 MAX_HTTP_HEADER = 32768
 DISCOVERY_FRESH_SECONDS = 8.0
 
@@ -130,6 +130,10 @@ class RelayState:
         self.phones: dict[str, dict] = {}
         self.paired: dict[str, dict] = {}
         self.selected_id: str | None = None
+        self.route_pref: str = "auto"
+        self.manual_override: bool = False
+        self.phone_telemetry: dict[str, dict] = {}
+        self.phone_telemetry_at: dict[str, float] = {}
         self.pairing: dict = {"state": "idle"}
         self.logs: collections.deque[str] = collections.deque(maxlen=120)
         self.load_store()
@@ -148,6 +152,9 @@ class RelayState:
                                             "last_family": str(v.get("last_family") or
                                                                ("6" if ":" in str(v.get("last_ip") or "") else "4"))}
                                    for k, v in paired.items() if isinstance(v, dict) and v.get("key")}
+                rp = str(data.get("route") or "auto")
+                if rp in ("auto", "phone", "librehaptics"):
+                    self.route_pref = rp
                 sel = data.get("selected")
                 self.selected_id = str(sel) if sel else None
                 if self.selected_id and self.selected_id not in self.paired:
@@ -158,7 +165,7 @@ class RelayState:
             pass
 
     def save_store_locked(self) -> None:
-        data = {"selected": self.selected_id, "paired": self.paired}
+        data = {"selected": self.selected_id, "paired": self.paired, "route": self.route_pref}
         tmp = self.store_path + ".tmp"
         try:
             with open(tmp, "w", encoding="utf-8") as fh:
@@ -246,12 +253,28 @@ class RelayState:
                     rec["ip6"], rec["scope6"], rec["ip6_ts"] = v6_adv[0], 0, now
             self.phones[pid] = rec
             new_eff = self.effective_address(rec, now)[0]
+            pr = self.paired.get(pid)
+            if pr is not None and new_eff:
+                eff_scope = int(rec.get("scope6") or 0) if ":" in new_eff else 0
+                eff_fam = "6" if ":" in new_eff else "4"
+                if pr.get("last_ip") != new_eff or int(pr.get("last_scope") or 0) != eff_scope or str(pr.get("last_family") or "") != eff_fam:
+                    pr["last_ip"] = new_eff
+                    pr["last_scope"] = eff_scope
+                    pr["last_family"] = eff_fam
+                    try:
+                        self.save_store_locked()
+                    except Exception:
+                        pass
         return old.get("id") is None or old_eff != new_eff or old.get("name") != name
 
     # ---- target resolution used by the TCP relay and the test sender
     def resolve_target(self) -> dict | None:
         now = time.time()
         with self.lock:
+            if self.manual_phone and self.manual_override:
+                fam = "6" if ":" in self.manual_phone else "4"
+                return {"id": None, "ip": self.manual_phone, "scope": 0, "family": fam, "port": self.phone_port,
+                        "key": self.manual_key, "name": self.manual_phone, "source": "manual"}
             if self.selected_id and self.selected_id in self.paired:
                 rec = self.paired[self.selected_id]
                 ph = self.phones.get(self.selected_id)
@@ -297,9 +320,20 @@ class RelayState:
                                    "selected": pid == self.selected_id, "last_seen_age": None})
             phones.sort(key=lambda p: (not p["online"], p["name"].lower()))
             target = self.resolve_target()
+            tele = None
+            tele_age = None
+            if target:
+                tid = target.get("id") or "__manual__"
+                tele = self.phone_telemetry.get(tid)
+                ts = self.phone_telemetry_at.get(tid)
+                if tele is not None and ts:
+                    tele_age = round(now - ts, 1)
             return {
                 "protocol": PROTOCOL, "relay_version": RELAY_VERSION, "ui_port": self.ui_port, "listen_port": self.listen_port,
                 "discovery_port": self.discovery_port, "control_port": self.control_port,
+                "route_pref": self.route_pref,
+                "manual": ({"ip": self.manual_phone, "override": bool(self.manual_override)} if self.manual_phone else None),
+                "phone_telemetry": tele, "phone_telemetry_age": tele_age,
                 "phones": phones,
                 "target": ({"id": target["id"], "name": target["name"], "ip": target["ip"], "scope": target.get("scope", 0),
                             "family": target.get("family", "4"), "source": target["source"]} if target else None),
@@ -312,13 +346,22 @@ class RelayState:
 def tcp_connect(host: str, port: int, timeout: float = 5.0, scope: int = 0) -> socket.socket:
     """connect() that also works for IPv6 literals and link-local addresses (scope/zone id)."""
     if ":" not in (host or ""):
-        return socket.create_connection((host, port), timeout=timeout)
+        sock4 = socket.create_connection((host, port), timeout=timeout)
+        try:
+            sock4.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        return sock4
     infos = socket.getaddrinfo(host, port, socket.AF_INET6, socket.SOCK_STREAM, 0, socket.AI_NUMERICHOST)
     last: OSError | None = None
     for fam, stype, proto, _canon, sa in infos:
         sock = None
         try:
             sock = socket.socket(fam, stype, proto)
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
             sock.settimeout(timeout)
             zone = int(scope) if scope else (int(sa[3]) if len(sa) > 3 else 0)
             sock.connect((sa[0], sa[1], 0, zone))
@@ -455,9 +498,7 @@ def pair_worker(state: RelayState, phone_id: str, ip: str, ctl: int, name: str, 
 # ----------------------------------------------------------------------------- TCP relay (18233)
 
 def prepare_client_bytes(client: socket.socket, key: str | None) -> bytes:
-    """Read the first HTTP request and inject X-LH-Key before forwarding it upstream."""
-    if not key:
-        return b""
+    """Read the first HTTP request and inject X-LH-Key (when we have one) before forwarding upstream."""
     buf = b""
     client.settimeout(5)
     try:
@@ -474,7 +515,7 @@ def prepare_client_bytes(client: socket.socket, key: str | None) -> bytes:
         except OSError:
             pass
     sep = buf.find(b"\r\n\r\n")
-    if sep < 0:
+    if sep < 0 or not key:
         return buf
     head = buf[:sep]
     if b"\r\nx-lh-key:" in head.lower():
@@ -482,35 +523,51 @@ def prepare_client_bytes(client: socket.socket, key: str | None) -> bytes:
     return head + b"\r\nX-LH-Key: " + key.encode("ascii", "ignore") + buf[sep:]
 
 
-def pump(src: socket.socket, dst: socket.socket, first: bytes = b"") -> None:
+def _split_ws_request(first: bytes) -> tuple[bytes, bytes]:
+    sep = first.find(b"\r\n\r\n")
+    if sep < 0:
+        return first, b""
+    return first[:sep + 4], first[sep + 4:]
+
+
+def _read_http_header(sock: socket.socket, limit: int = 8192, timeout: float = 8.0) -> tuple[bytes, bytes]:
+    sock.settimeout(timeout)
+    buf = b""
     try:
-        if first:
-            dst.sendall(first)
-        while True:
-            data = src.recv(65536)
-            if not data:
+        while b"\r\n\r\n" not in buf and len(buf) < limit:
+            chunk = sock.recv(4096)
+            if not chunk:
                 break
-            dst.sendall(data)
-    except OSError:
-        pass
+            buf += chunk
     finally:
-        for s in (src, dst):
-            try:
-                s.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            try:
-                s.close()
-            except OSError:
-                pass
+        try:
+            sock.settimeout(None)
+        except OSError:
+            pass
+    sep = buf.find(b"\r\n\r\n")
+    if sep < 0:
+        return buf, b""
+    return buf[:sep + 4], buf[sep + 4:]
 
 
-def http_short_error(code: int, text: str) -> bytes:
-    body = (text + "\n").encode("ascii", "ignore")
-    reason = http.server.BaseHTTPRequestHandler.responses.get(code, ("Error",))[0]
-    head = (f"HTTP/1.1 {code} {reason}\r\nContent-Type: text/plain\r\n"
-            f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n")
-    return head.encode("ascii") + body
+def _open_upstream(target: dict, request_head: bytes, first_rest: bytes, drain_replay: bool) -> tuple[socket.socket, bytes]:
+    """Open a phone WS upstream. On reconnect (drain_replay) the new HTTP 101 response is consumed and returned as leftover."""
+    up = tcp_connect(target["ip"], target["port"], timeout=5.0, scope=int(target.get("scope") or 0))
+    try:
+        up.sendall(request_head + (b"" if drain_replay else first_rest))
+        leftover = b""
+        if drain_replay:
+            head, leftover = _read_http_header(up)
+            first_line = head.split(b"\r\n", 1)[0] if head else b""
+            if b" 101 " not in first_line:
+                raise OSError(f"phone refused relay reconnect: {first_line.decode('latin-1', 'replace')[:80] or 'no response'}")
+        return up, leftover
+    except Exception:
+        try:
+            up.close()
+        except OSError:
+            pass
+        raise
 
 
 def handle_client(state: RelayState, client: socket.socket) -> None:
@@ -528,8 +585,11 @@ def handle_client(state: RelayState, client: socket.socket) -> None:
         client.close()
         state.log(f"[relay] {peer[0]}:{peer[1]} refused - no phone selected/paired yet")
         return
+
+    first = prepare_client_bytes(client, target["key"])
+    request_head, first_rest = _split_ws_request(first)
     try:
-        upstream = tcp_connect(target["ip"], target["port"], timeout=5.0, scope=int(target.get("scope") or 0))
+        upstream, _ = _open_upstream(target, request_head, first_rest, drain_replay=False)
     except OSError as exc:
         try:
             client.sendall(http_short_error(502, f"Cannot reach phone {display_addr(target['ip'], int(target.get('scope') or 0))}: {exc}"))
@@ -539,10 +599,103 @@ def handle_client(state: RelayState, client: socket.socket) -> None:
         state.log(f"[relay] {peer[0]}:{peer[1]} -> {display_addr(target['ip'], int(target.get('scope') or 0))}:{target['port']} FAILED: {exc}")
         return
     state.log(f"[relay] {peer[0]}:{peer[1]} -> {target['name']} ({display_addr(target['ip'], int(target.get('scope') or 0))}:{target['port']})")
-    t = threading.Thread(target=pump, args=(upstream, client), daemon=True)
-    t.start()
-    pump(client, upstream, prepare_client_bytes(client, target["key"]))
-    t.join(timeout=2)
+
+    holder: dict = {"up": upstream, "client": client}
+    state_lock = threading.Lock()
+    send_lock = threading.Lock()
+    grace = float(getattr(state, "phone_grace_seconds", 15.0) or 0.0)
+
+    def upstream_reader(up: socket.socket, generation: int) -> None:
+        try:
+            while True:
+                data = up.recv(65536)
+                if not data:
+                    break
+                with send_lock:
+                    client.sendall(data)
+        except OSError:
+            pass
+        finally:
+            try:
+                up.close()
+            except OSError:
+                pass
+            with state_lock:
+                if holder.get("up") is up:
+                    holder["up"] = None
+                    state.log(f"[relay] {peer[0]}:{peer[1]} phone upstream lost - holding game session up to {int(grace)} s for reconnect")
+
+    def spawn_reader(up: socket.socket, generation: int) -> None:
+        threading.Thread(target=upstream_reader, args=(up, generation), daemon=True).start()
+
+    generation = 0
+    spawn_reader(upstream, generation)
+
+    def reconnect() -> socket.socket | None:
+        nonlocal generation
+        deadline = time.monotonic() + grace
+        while time.monotonic() < deadline:
+            tgt = state.resolve_target() or target
+            try:
+                up, leftover = _open_upstream(tgt, request_head, b"", drain_replay=True)
+                generation += 1
+                with state_lock:
+                    holder["up"] = up
+                spawn_reader(up, generation)
+                if leftover:
+                    with send_lock:
+                        client.sendall(leftover)
+                state.log(f"[relay] {peer[0]}:{peer[1]} phone upstream reconnected - game session kept")
+                return up
+            except OSError:
+                time.sleep(0.5)
+        return None
+
+    def finish() -> None:
+        with state_lock:
+            up = holder.get("up")
+            holder["up"] = None
+        for sock in (up, client):
+            if sock is None:
+                continue
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    try:
+        while True:
+            try:
+                data = client.recv(65536)
+            except OSError:
+                break
+            if not data:
+                break
+            while True:
+                with state_lock:
+                    up = holder.get("up")
+                if up is None:
+                    up = reconnect()
+                    if up is None:
+                        state.log(f"[relay] {peer[0]}:{peer[1]} phone did not return within {int(grace)} s - closing game session")
+                        return
+                try:
+                    up.sendall(data)
+                    break
+                except OSError:
+                    try:
+                        up.close()
+                    except OSError:
+                        pass
+                    with state_lock:
+                        if holder.get("up") is up:
+                            holder["up"] = None
+    finally:
+        finish()
 
 
 def serve_relay(state: RelayState) -> None:
@@ -1124,7 +1277,14 @@ class UnifiedRouter:
 
     def describe(self) -> dict:
         route = self.route()
-        return {"route": route, "setting": self.route_setting,
+        if self.route_setting == "phone":
+            reason = "pinned to phone"
+        elif self.route_setting == "librehaptics":
+            reason = "pinned to LibreHaptics UDP"
+        else:
+            reason = ("auto: LibreHaptics desktop detected" if self.librehaptics_running
+                      else "auto: no LibreHaptics desktop detected, using phone")
+        return {"route": route, "setting": self.route_setting, "reason": reason,
                 "librehaptics_running": self.librehaptics_running,
                 "librehaptics_processes": list(self.librehaptics_names),
                 "lh_host": self.lh_host, "lh_port": self.lh_port,
@@ -1741,6 +1901,7 @@ button.ghost{background:transparent}button.danger{background:#391313;border-colo
 .row{display:flex;align-items:center;gap:10px;margin:6px 0}
 .row label{width:140px;color:var(--muted);font-size:12px}
 input[type=range]{flex:1;accent-color:var(--accent)}
+select,input[type=text]{background:#17191e;color:var(--text);border:1px solid var(--line);border-radius:6px;padding:7px 9px;font:12px var(--mono)}
 .val{font:12px var(--mono);width:42px;text-align:right}
 .buttons{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
 .status{margin-top:10px;font:12px var(--mono);color:var(--muted);min-height:16px}
@@ -1760,6 +1921,14 @@ pre#logs{margin:0;font:11px var(--mono);color:#aab2bd;white-space:pre-wrap;max-h
     <h2>Phones on your network</h2>
     <p class="hint">Phones running the app with the PC link enabled broadcast a beacon every 2 s (UDP <span id="dport">19877</span>) - no IP address needed. Click PAIR and compare the number with the phone.</p>
     <div id="phones"></div>
+  </section>
+  <section class="card" id="ctlCard">
+    <h2>Connection control</h2>
+    <div class="row"><label>Haptics route</label><select id="routeSel"><option value="auto">auto (detect LibreHaptics desktop)</option><option value="phone">phone only (pin)</option><option value="librehaptics">LibreHaptics UDP only (pin)</option></select><button id="routeBtn">APPLY</button></div>
+    <div class="row"><label>Manual phone IP</label><input id="manualIp" type="text" placeholder="192.168.x.x" style="flex:1"><button id="manualBtn">USE IP</button><button id="manualClear" class="ghost">CLEAR</button></div>
+    <div class="buttons"><button id="releaseBtn" class="danger">RELEASE VEST TO PC</button><button id="dlDiag" class="ghost">DOWNLOAD DIAGNOSTICS</button></div>
+    <div id="chain" class="status"></div>
+    <div id="ctlStatus" class="status"></div>
   </section>
   <section class="card" id="pairCard">
     <h2>Pairing</h2>
@@ -1816,6 +1985,10 @@ function render(){
   $('relayDot').className='dot '+(t?'on':'off');
   const r=state.router;
   $('route').textContent = r ? ('route: '+(r.route==='librehaptics'?'LibreHaptics UDP '+r.lh_port+' (unified)':'phone'+(r.setting==='auto'?' (no LibreHaptics detected)':''))+(r.bhaptics_ports_bound.length?' · bHaptics ws :'+r.bhaptics_ports_bound.join(','):'')) : '';
+  if(r) $('routeSel').value = r.setting || 'auto';
+  if(state.manual && state.manual.ip && !$('manualIp').value) $('manualIp').value = state.manual.ip;
+  const pt = state.phone_telemetry;
+  $('chain').textContent = t ? ('PC relay → ' + t.name + ' · ' + (pt ? ('phone v' + (pt.phoneVersion || '?') + ' · vest ' + (pt.vestConnected ? 'connected' : 'disconnected') + (pt.batteryPct > 0 ? ' ' + pt.batteryPct + '%' : '') + (pt.releasedToPc ? ' · RELEASED TO PC' : '') + ' · RTT ' + pt.rttMs + ' ms · ' + state.phone_telemetry_age + ' s ago') : 'no phone telemetry yet (keepalive pending)')) : 'no phone target - pair one below';
   $('dport').textContent=state.discovery_port;
   const list=$('phones');
   if(!state.phones.length){
@@ -1855,6 +2028,11 @@ $('intensity').addEventListener('input',e=>$('intVal').textContent=e.target.valu
 $('duration').addEventListener('input',e=>$('durVal').textContent=e.target.value);
 document.querySelectorAll('[data-pattern]').forEach(b=>b.addEventListener('click',()=>sendTest(b.dataset.pattern)));
 $('stopBtn').addEventListener('click',()=>sendTest('stop'));
+$('routeBtn').onclick=()=>api('/api/route',{route:$('routeSel').value}).then(r=>{state=r;render();setStatus('ctlStatus','Route pinned','ok');}).catch(e=>setStatus('ctlStatus',e.message,'err'));
+$('manualBtn').onclick=()=>api('/api/manual',{ip:$('manualIp').value}).then(r=>{state=r;render();setStatus('ctlStatus','Manual IP active','ok');}).catch(e=>setStatus('ctlStatus',e.message,'err'));
+$('manualClear').onclick=()=>api('/api/manual_clear',{}).then(r=>{state=r;render();setStatus('ctlStatus','Manual IP cleared','ok');}).catch(e=>setStatus('ctlStatus',e.message,'err'));
+$('releaseBtn').onclick=()=>{ if(!confirm('Disconnect the phone from the vest and disable phone auto-connect so this PC can connect BLE directly?')) return; setStatus('ctlStatus','releasing...',''); api('/api/release',{}).then(r=>{setStatus('ctlStatus','Released to PC: '+r.detail,'ok'); refresh();}).catch(e=>setStatus('ctlStatus',e.message,'err')); };
+$('dlDiag').onclick=()=>{ const blob=new Blob([JSON.stringify({at:new Date().toISOString(),relay:state},null,2)],{type:'application/json'}); const a=document.createElement('a'); a.href=URL.createObjectURL(blob); a.download='librehaptics-relay-diagnostics.json'; a.click(); setTimeout(()=>URL.revokeObjectURL(a.href),1000); };
 setInterval(refresh,1000); refresh();
 </script>
 </body></html>
@@ -1969,6 +2147,70 @@ class UiHandler(http.server.BaseHTTPRequestHandler):
                 res = {"ok": False, "detail": str(exc), "phone": target["name"]}
             self._json(res, 200 if res.get("ok") else 502)
             return
+        if path == "/api/route":
+            val = str(body.get("route") or "auto")
+            if val not in ("auto", "phone", "librehaptics"):
+                self._json({"error": "route must be auto, phone or librehaptics"}, 400)
+                return
+            with st.lock:
+                st.route_pref = val
+                st.save_store_locked()
+                router = getattr(st, "router", None)
+                if router is not None:
+                    router.route_setting = val
+                st.log(f"[route] pinned route set to {val} from web UI")
+            self._json(st.snapshot())
+            return
+        if path == "/api/manual":
+            ip = str(body.get("ip") or "").strip()
+            valid = False
+            for fam in (socket.AF_INET, socket.AF_INET6):
+                try:
+                    socket.inet_pton(fam, ip)
+                    valid = True
+                    break
+                except OSError:
+                    pass
+            if not valid:
+                self._json({"error": "Enter a valid IPv4 or IPv6 address"}, 400)
+                return
+            with st.lock:
+                key = ""
+                if st.selected_id and st.selected_id in st.paired:
+                    key = str(st.paired[st.selected_id].get("key") or "")
+                if not key:
+                    key = str(st.manual_key or "")
+                if not key and any((p.get("hasKey") for p in st.phones.values())):
+                    self._json({"error": "Access key required: pair the phone once first"}, 400)
+                    return
+                st.manual_phone = ip
+                st.manual_key = key or None
+                st.manual_override = True
+                st.log(f"manual phone IP override: {ip}")
+            self._json(st.snapshot())
+            return
+        if path == "/api/manual_clear":
+            with st.lock:
+                st.manual_override = False
+                st.log("manual phone IP override cleared")
+            self._json(st.snapshot())
+            return
+        if path == "/api/release":
+            target = st.resolve_target()
+            if not target:
+                self._json({"ok": False, "detail": "No phone selected or paired"}, 502)
+                return
+            res = control_request(st, target, {"op": "release_vest", "proto": PROTOCOL,
+                                               "client": socket.gethostname() + " Relay",
+                                               "key": target.get("key") or ""})
+            ack = res["msg"]
+            ok = res["ok"] and ack.get("op") == "release_ack"
+            if ok:
+                st.log(f"[release] {target.get('name') or target['ip']} released the vest to this PC - phone auto-connect is now OFF")
+            else:
+                st.log(f"[release] {target.get('name') or target['ip']} failed: {res['detail']}")
+            self._json({"ok": ok, "detail": res["detail"], "rttMs": res["rttMs"], "ack": ack}, 200 if ok else 502)
+            return
         self._json({"error": "not found"}, 404)
 
 
@@ -1985,11 +2227,50 @@ def start_ui(state: RelayState) -> None:
 
 # ----------------------------------------------------------------------------- main
 
+def resolve_control_port(state: RelayState, target: dict) -> int:
+    pid = target.get("id")
+    ctl = state.control_port
+    with state.lock:
+        ph = state.phones.get(pid) if pid else None
+        rec = state.paired.get(pid) if pid else None
+        if ph and ph.get("ctl"):
+            ctl = int(ph["ctl"])
+        elif rec and rec.get("ctl"):
+            ctl = int(rec["ctl"])
+    return ctl
+
+
+def control_request(state: RelayState, target: dict, payload: dict, timeout: float = 2.0) -> dict:
+    """One authenticated JSON op on the phone's pairing/control TCP port; returns {ok,msg,detail,rttMs,ctl}."""
+    ctl = resolve_control_port(state, target)
+    sock = None
+    t0 = time.perf_counter()
+    try:
+        sock = tcp_connect(target["ip"], ctl, timeout=timeout, scope=int(target.get("scope") or 0))
+        sock.settimeout(timeout)
+        sock.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+        reader = sock.makefile("rb")
+        line = reader.readline(4096)
+        msg = json.loads(line.decode("utf-8", "replace")) if line else {}
+        rtt = round((time.perf_counter() - t0) * 1000.0, 1)
+        ok = msg.get("status") == "ok"
+        return {"ok": ok, "msg": msg, "detail": str(msg.get("status") or "no reply"), "rttMs": rtt, "ctl": ctl}
+    except Exception as exc:
+        rtt = round((time.perf_counter() - t0) * 1000.0, 1)
+        return {"ok": False, "msg": {}, "detail": str(exc), "rttMs": rtt, "ctl": ctl}
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
 def heartbeat_loop(state: RelayState, interval: float) -> None:
-    """Non-haptic keepalive: tells the phone's background service the PC is still alive.
+    """Non-haptic keepalive + telemetry pull from the phone's background service.
 
     Uses the pairing TCP channel op "keepalive" (no TrueGear frames, no vibration); the phone
-    answers keepalive_ack and refreshes its idle-auto-stop timestamp. Logs only transitions.
+    answers keepalive_ack (with CPU-light status fields) and refreshes its idle-auto-stop timestamp.
     """
     last_ok: bool | None = None
     while True:
@@ -1997,44 +2278,24 @@ def heartbeat_loop(state: RelayState, interval: float) -> None:
         target = state.resolve_target()
         if not target:
             continue
-        pid = target.get("id")
-        ctl = state.control_port
-        with state.lock:
-            ph = state.phones.get(pid) if pid else None
-            rec = state.paired.get(pid) if pid else None
-            if ph and ph.get("ctl"):
-                ctl = int(ph["ctl"])
-            elif rec and rec.get("ctl"):
-                ctl = int(rec["ctl"])
         name = target.get("name") or target.get("ip")
-        ok = False
-        detail = ""
-        sock = None
-        try:
-            sock = tcp_connect(target["ip"], ctl, timeout=2.0, scope=int(target.get("scope") or 0))
-            sock.settimeout(2.0)
-            req = {"op": "keepalive", "proto": PROTOCOL, "client": socket.gethostname() + " Relay",
-                   "key": target.get("key") or ""}
-            sock.sendall((json.dumps(req) + "\n").encode("utf-8"))
-            reader = sock.makefile("rb")
-            line = reader.readline(2048)
-            msg = json.loads(line.decode("utf-8", "replace")) if line else {}
-            ok = msg.get("op") == "keepalive_ack" and msg.get("status") == "ok"
-            detail = str(msg.get("status") or "no reply")
-        except Exception as exc:
-            detail = str(exc)
-        finally:
-            if sock is not None:
-                try:
-                    sock.close()
-                except OSError:
-                    pass
+        pid = target.get("id") or "__manual__"
+        res = control_request(state, target, {"op": "keepalive", "proto": PROTOCOL,
+                                               "client": socket.gethostname() + " Relay",
+                                               "key": target.get("key") or ""})
+        ok = res["ok"] and res["msg"].get("op") == "keepalive_ack"
+        detail = res["detail"]
+        if ok:
+            tele = {k: v for k, v in res["msg"].items() if k not in ("op", "status")}
+            tele["rttMs"] = res["rttMs"]
+            with state.lock:
+                state.phone_telemetry[pid] = tele
+                state.phone_telemetry_at[pid] = time.time()
         if ok and last_ok is not True:
-            state.log(f"[heartbeat] keepalive to {name} ({target['ip']}:{ctl}) active - phone will not idle-stop while relay runs")
+            state.log(f"[heartbeat] keepalive to {name} ({target['ip']}:{res['ctl']}) active in {res['rttMs']} ms - phone will not idle-stop while relay runs")
         elif not ok and last_ok is not False:
-            state.log(f"[heartbeat] keepalive to {name} ({target['ip']}:{ctl}) failed: {detail}")
+            state.log(f"[heartbeat] keepalive to {name} ({target['ip']}:{res['ctl']}) failed: {detail}")
         last_ok = ok
-
 
 def main() -> None:
     print(f"[relay] truegear_relay.py v{RELAY_VERSION} ({os.path.abspath(__file__)})", flush=True)
@@ -2067,6 +2328,8 @@ def main() -> None:
                     help="when a phone is discovered over both families use its IPv6 address (default: IPv4 first, IPv6 fallback)")
     ap.add_argument("--heartbeat-seconds", type=float, default=20.0,
                     help="how often to send a non-haptic keepalive to the phone so its background service stays alive (0 = off, default 20)")
+    ap.add_argument("--phone-grace-seconds", type=float, default=15.0,
+                    help="if the phone link drops mid-game keep the game connection open and retry the phone for this long (0 = close immediately)")
     args = ap.parse_args()
 
     manual_phone = args.phone.strip() if args.phone else None
@@ -2076,6 +2339,7 @@ def main() -> None:
 
     state = RelayState(args.store, args.listen_port, args.phone_port, args.ui_port,
                        args.discovery_port, args.control_port, manual_phone, manual_key, args.prefer_ipv6)
+    state.phone_grace_seconds = args.phone_grace_seconds
     if state.paired:
         state.log(f"loaded {len(state.paired)} paired phone(s) from {os.path.basename(args.store)}")
 
@@ -2084,6 +2348,9 @@ def main() -> None:
                            args.bhaptics_legacy_port if args.bhaptics_legacy_port else None,
                            args.listen_port)
     state.router = router
+    if args.route == "auto" and state.route_pref in ("phone", "librehaptics"):
+        router.route_setting = state.route_pref
+        state.log(f"[route] restored pinned route from store: {state.route_pref}")
     router.start()
     if args.route != "auto":
         state.log(f"[route] forced route: {args.route}")

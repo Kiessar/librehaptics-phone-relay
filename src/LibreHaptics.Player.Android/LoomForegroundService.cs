@@ -119,11 +119,37 @@ public sealed class LoomForegroundService : Service
         PlayerConfigStore.Save(paths.ConfigDirectory, cfg);
     }
 
+    private global::Android.Net.Wifi.WifiManager.WifiLock? _wifiLock;
+    private bool _trueGearReleasedCached;
+
+    /// <summary>
+    /// Holds a WiFi lock while the foreground service runs so screen-off power saving does not
+    /// throttle beacons or add latency spikes to relayed haptics. Uses low-latency mode on API 29+.
+    /// </summary>
+    private void AcquireWifiLock()
+    {
+        try
+        {
+            var wm = GetSystemService(global::Android.Content.Context.WifiService) as global::Android.Net.Wifi.WifiManager;
+            if (wm == null) return;
+            var mode = OperatingSystem.IsAndroidVersionAtLeast(29)
+                ? global::Android.Net.WifiMode.FullLowLatency
+                : global::Android.Net.WifiMode.FullHighPerf;
+            _wifiLock ??= wm.CreateWifiLock(mode, "LibreHapticsRelay");
+            _wifiLock.SetReferenceCounted(false);
+            if (!_wifiLock.IsHeld) _wifiLock.Acquire();
+        }
+        catch
+        {
+        }
+    }
+
     public override void OnCreate()
     {
         base.OnCreate();
         EnsureNotificationChannel();
         _paths = new AndroidAppPaths(this);
+        AcquireWifiLock();
         _host = new LoomRuntimeHost(_paths, PhoneCapabilities);
         _host.ExternalPacketEnqueued += OnPacketEnqueued;
         _host.ActiveGameChanged += _ => BroadcastStatusIfUiAttached(force: true);
@@ -446,6 +472,12 @@ public sealed class LoomForegroundService : Service
                 lock (RuntimeLock)
                 {
                     var cfg = LoadConfig();
+                    if (!cfg.TrueGearBleAutoConnect)
+                    {
+                        cfg.TrueGearBleAutoConnect = true;
+                        SaveConfig(cfg);
+                    }
+                    _trueGearReleasedCached = false;
                     if (_trueGearBleBridge == null)
                     {
                         _trueGearBleBridge = CreateTrueGearBleBridge(cfg);
@@ -461,6 +493,7 @@ public sealed class LoomForegroundService : Service
                 lock (RuntimeLock)
                 {
                     _trueGearBleBridge?.Disconnect();
+                    _trueGearReleasedCached = true;
                 }
                 BroadcastStatusIfUiAttached(force: true);
                 break;
@@ -637,7 +670,7 @@ public sealed class LoomForegroundService : Service
                 if (lanOn && !_relayLanOn)
                 {
                     _pairingServer = new RelayPairingServer(OnRelayKeyEstablished, () => BroadcastStatusIfUiAttached(force: true),
-                        TouchActivity, () => _relayAccessKey);
+                        TouchActivity, () => _relayAccessKey, OnRelayReleaseVest, BuildRelayTelemetry);
                     _pairingServer.Start();
                     _beacon = new RelayBeaconBroadcaster(ResolveBeaconId(), ResolveBeaconName());
                     _beacon.SetHasKey(key.Length > 0);
@@ -681,6 +714,60 @@ public sealed class LoomForegroundService : Service
             {
                 _relayAccessKey = key;
                 _beacon?.SetHasKey(true);
+                _beacon?.SendNow();
+            }
+            BroadcastStatusIfUiAttached(force: true);
+        }
+        catch
+        {
+        }
+    }
+
+    private Dictionary<string, object?>? BuildRelayTelemetry()
+    {
+        try
+        {
+            bool connected, scanning, released;
+            int battery, idle;
+            lock (RuntimeLock)
+            {
+                var cfg = LoadConfig();
+                connected = _trueGearBleBridge?.IsConnected ?? false;
+                scanning = _trueGearBleBridge?.IsScanning ?? false;
+                battery = _trueGearBleBridge?.BatteryLevelPct ?? 0;
+                released = !cfg.TrueGearBleAutoConnect;
+                idle = cfg.IdleStopMinutes;
+            }
+            string version = "?";
+            try { version = PackageManager?.GetPackageInfo(PackageName, 0)?.VersionName ?? "?"; } catch { }
+            return new Dictionary<string, object?>
+            {
+                ["phoneVersion"] = version,
+                ["vestConnected"] = connected,
+                ["vestScanning"] = scanning,
+                ["batteryPct"] = battery,
+                ["releasedToPc"] = released,
+                ["idleStopMinutes"] = idle
+            };
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>PC relay asked (authenticated over the control channel) to take the vest: disconnect + disable auto-connect.</summary>
+    private void OnRelayReleaseVest()
+    {
+        try
+        {
+            lock (RuntimeLock)
+            {
+                var cfg = LoadConfig();
+                cfg.TrueGearBleAutoConnect = false;
+                SaveConfig(cfg);
+                _trueGearBleBridge?.Disconnect();
+                _trueGearReleasedCached = true;
             }
             BroadcastStatusIfUiAttached(force: true);
         }
@@ -775,6 +862,7 @@ public sealed class LoomForegroundService : Service
     {
         if (_host == null) return;
 
+        _trueGearReleasedCached = !cfg.TrueGearBleAutoConnect;
         _configuredBhapticsModel = cfg.BhapticsModel;
         SyncBhapticsBridge(ref _bleBridge, cfg.BhapticsBleEnabled, cfg.BhapticsBleAddress, cfg.BhapticsModel, cfg.BhapticsVestIntensityPct);
         SyncBhapticsBridge(ref _tactosyLeftBridge, cfg.BhapticsTactosyEnabled, cfg.BhapticsTactosyLeftAddress, BhapticsDeviceModel.TactosyArmLeft, cfg.BhapticsTactosyIntensityPct);
@@ -1249,6 +1337,7 @@ public sealed class LoomForegroundService : Service
                 dto.PairingRemote = pairingRemote;
             }
             dto.IngressAccessKey = _relayAccessKey;
+            dto.TrueGearReleased = _trueGearReleasedCached;
 
             if (_uiAttached)
             {
@@ -1457,6 +1546,8 @@ public sealed class LoomForegroundService : Service
         _statusTimer?.Dispose();
         _athTelemetryTimer?.Dispose();
         _idleTimer?.Dispose();
+        try { _wifiLock?.Release(); } catch { }
+        _wifiLock = null;
         StopRelayFeatures();
         StopAudioCaptureInternal(downgradeForeground: false);
         _isForegroundPromoted = false;

@@ -48,6 +48,13 @@ public sealed class RelayBeaconBroadcaster : IDisposable
         }
     }
 
+    /// <summary>Send a beacon immediately (e.g. right after pairing) instead of waiting for the 2 s tick.</summary>
+    public void SendNow()
+    {
+        if (_disposed) return;
+        SendOnce();
+    }
+
     public void Dispose()
     {
         if (_disposed) return;

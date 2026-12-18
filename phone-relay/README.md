@@ -242,7 +242,7 @@ Default `--route auto`: the relay scans for a running LibreHaptics desktop proce
   `.tact` key playback approximates the original ADSR scheduler (spatial hints + layer
   freq/decay + path keyframe timing, intensity passed as energy, duration → `decay_ms`).
 
-## UI on the phone (0.5.22)
+## UI on the phone (0.5.23)
 
 - Opens in USER view: colour-coded headline strip + pulsing dot while events arrive, three
   cards — EVENTS FROM PC (RECEIVING / WAITING / IDLE, count, last-event age), VEST (link +
@@ -254,6 +254,7 @@ Default `--route auto`: the relay scans for a running LibreHaptics desktop proce
   candidate numbers, client · IP and CANCEL; the headline also reads "PC wants to pair —
   pick the matching number".
 - Portrait/narrow layout: below 640 DIPs width the three state cards (EVENTS FROM PC, VEST, FROM YOUR PC) switch from 3 side-by-side columns to a vertical stack (EVENTS -> VEST -> FROM YOUR PC), and the battery footer turns vertical; re-evaluated on every SizeChanged (rotation).
+- 0.5.23 connectivity + UI round (phone 0.5.23/code 21, relay 0.5.23): relay TCP_NODELAY on the phone upstream + phone TrueGear WS accepted sockets (`NoDelay`), Android TrueGear BLE requests `CONNECTION_PRIORITY_HIGH` on connect, foreground service holds a WiFi low-latency lock (`WAKE_LOCK` permission added) while running. Relay now keeps the game WS session alive if the phone link drops mid-game: client bytes are not read/lost during the outage, it retries the phone for `--phone-grace-seconds` (default 15 s), resends the cached WS upgrade, drains the new 101 and resumes the same game connection. PC web UI adds Connection control: route pin (`auto`/`phone`/`librehaptics`, persisted; reason shown), manual phone IP override (needs paired key), `RELEASE VEST TO PC` (authenticated `release_vest` control op -> phone disconnects BLE, disables auto-connect, updates phone UI/headline; phone refuses release without a key), chain/health line from keepalive telemetry (phone version, vest, battery, released flag, RTT/age) and DOWNLOAD DIAGNOSTICS (state+logs JSON). Phone keepalive ack now carries telemetry; beacon updates paired last_ip from fresh beacons and emits immediately after pairing; USER headline/diagnostics show release-to-PC state. Verified: relay reconnect test PASS (phone dropped after frame 1, second phone connection received frame 2 on same game socket), relay UI/API test PASS (telemetry, route pin, release, manual IP, HTML), relay E2E phone-route suite PASS, pair server 12/12 PASS, APK Release build 0/0 versionName 0.5.23/code 21. Not hardware-tested.
 - 0.5.22 release-to-PC (phone only, relay unchanged at 0.5.21): USER vest card shows `RELEASE FOR PC` while connected; DEV/HARDWARE card has the same button. It immediately disconnects BLE, turns off scanning and persists `TrueGearBleAutoConnect=false`, so the service will not auto-connect/reconnect on config reload, UI attach, status requests or restart — the PC (TrueGear Player / LibreHaptics desktop) can bind the vest directly. When released, the phone button reads `RECONNECT VEST` and the hint says auto-connect is off; pressing it sets the flag true, saves config and scans again. Implemented via `ActionDisconnectTrueGearBle` + `AndroidTrueGearBleBridge.Disconnect()` and a guard around every `TryConnectFromSystemBluetooth` path; feature UI is gated to `Capabilities.IsPhoneRelay` so Quest is unchanged. Verified: APK Release build 0/0, versionName 0.5.22 / code 20.
 - 0.5.21 keepalive (no vibration): while the PC relay runs it sends `{"op":"keepalive","proto":"lhrelay1","key":"..."}` every `--heartbeat-seconds` (default 20 s, 0 off) to the paired phone's control TCP port. Phone `RelayPairingServer` checks the key (FixedTimeEquals, empty key allowed before pairing), calls `TouchActivity` and answers `keepalive_ack ok` — no WS frame, no haptic command, nothing sent to the vest. This stops the phone foreground service from hitting the 10-minute idle auto-stop when the UI is detached/screen off while the relay/player is running. Relay logs one line when heartbeat becomes active or fails. Needs BOTH new files (phone side is new in 0.5.21; an older APK answers unknown_op). Verified: mock TCP control server received 3 keepalives in 4 s with the configured key; relay logged `[heartbeat] ... active`; APK Release build 0/0, versionName 0.5.21 / code 19.
 - PC relay 0.5.20: fixed a JavaScript SYNTAX ERROR in the embedded web UI (`route` line had a duplicated `:`), which aborted the whole script: the page rendered static HTML only - no version string, no phone row rendering, and NO PAIR button. Verified in a headless browser against the real relay: header reads v0.5.20, a mock phone renders ONLINE with a PAIR button, and /api/state exposes relay_version. This is why the earlier 0.5.19 version/PAIR changes were not visible in the browser. Do not judge the relay by an old process: stop every running truegear_relay.py, run the new file, and hard-refresh with Ctrl+F5; the header must read v0.5.20.
@@ -299,14 +300,14 @@ Default `--route auto`: the relay scans for a running LibreHaptics desktop proce
 workload in `E:/dev/android-toolchain`, JDK 17, Android SDK 34; signing
 `E:/dev/librehaptics-phone/keys/phone-relay.keystore`).
 
-Built 2026-12-18: `dist/librehaptics-phone-relay-0.5.22.apk` (17.6 MB, arm64-v8a, minSdk 29,
-targetSdk 34, versionName 0.5.22 / versionCode 20, label "LibreHaptics Phone Relay", launchable
+Built 2026-12-18: `dist/librehaptics-phone-relay-0.5.23.apk` (17.6 MB, arm64-v8a, minSdk 29,
+targetSdk 34, versionName 0.5.23 / versionCode 21, label "LibreHaptics Phone Relay", launchable
 `org.librehaptics.player.android.MainActivity`, ApplicationId `org.librehaptics.player.phone`,
 0 warnings / 0 errors).
 
 ## Use
 
-1. Install `dist/librehaptics-phone-relay-0.5.22.apk` (adb install -r or copy to phone).
+1. Install `dist/librehaptics-phone-relay-0.5.23.apk` (adb install -r or copy to phone).
    Note: activity name changed (Quest -> Android) in 0.5.8 so an older home-screen shortcut
    is stale; the app updates in place because ApplicationId + signing key are unchanged.
 2. Start the app, pair the TrueGear vest (USER view CONNECT BLE, or DEV sidebar), tap

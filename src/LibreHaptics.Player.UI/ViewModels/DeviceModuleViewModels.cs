@@ -203,6 +203,7 @@ public sealed partial class TrueGearDeviceViewModel : DeviceModuleViewModel
     public override void ApplyServiceStatus(LoomServiceStatusDto dto)
     {
         UpdateConnectionVisual(dto.TrueGearConnected, "Connected BLE");
+        if (dto.TrueGearReleased) IsReleasedForPc = true;
         OnPropertyChanged(nameof(ShowReleaseButton));
         IsScanning = dto.TrueGearScanning;
         BatteryText = dto.TrueGearConnected && dto.TrueGearBatteryPct > 0

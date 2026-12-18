@@ -148,6 +148,7 @@ public sealed class VirtualTrueGearServer : IDisposable
             try
             {
                 var client = await listener.AcceptTcpClientAsync(ct).ConfigureAwait(false);
+                try { client.NoDelay = true; } catch { }
                 _ = Task.Run(() => HandleClientAsync(client, ct), ct);
             }
             catch (OperationCanceledException)

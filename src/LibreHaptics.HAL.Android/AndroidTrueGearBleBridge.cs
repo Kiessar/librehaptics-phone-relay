@@ -1263,6 +1263,7 @@ public sealed class AndroidTrueGearBleBridge : IHardwareBridge
 
         if (notifyConnected)
         {
+            try { gatt?.RequestConnectionPriority(GattConnectionPriority.High); } catch { }
             SignalWriter();
             ConnectionStateChanged?.Invoke(true);
         }

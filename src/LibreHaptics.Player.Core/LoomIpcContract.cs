@@ -127,6 +127,8 @@ public sealed class LoomServiceStatusDto
     public List<string> PairingOptions { get; set; } = new();
     public string PairingClient { get; set; } = string.Empty;
     public string PairingRemote { get; set; } = string.Empty;
+    /// <summary>True when the vest was released to the PC (phone auto-connect disabled).</summary>
+    public bool TrueGearReleased { get; set; }
 
     /// <summary>Phone build only: current access key from config (null = not reported). Lets the UI follow a key exchanged by pairing.</summary>
     public string? IngressAccessKey { get; set; }

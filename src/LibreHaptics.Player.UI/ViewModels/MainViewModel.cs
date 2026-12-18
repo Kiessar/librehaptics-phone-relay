@@ -63,7 +63,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty] private string _packetHistoryFilePath = string.Empty;
     [ObservableProperty] private byte[] _liveVestLevels = new byte[42];
     [ObservableProperty] private string _activeVestChannelsText = "ACTIVE: 0/40";
-    [ObservableProperty] private string _appVersionText = "v0.5.22";
+    [ObservableProperty] private string _appVersionText = "v0.5.23";
 
     // --- Debug tab diagnostics ---
     [ObservableProperty] private string _shmStatusText = "SHM: inactive";
@@ -130,6 +130,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private bool _serviceOnline;
     private DateTime _lastServiceStatusUtc = DateTime.MinValue;
     private bool _killSwitchEngaged;
+    private bool _trueGearReleased;
     private DateTime _rateWindowUtc = DateTime.MinValue;
     private DateTime _lastNetRefreshUtc = DateTime.MinValue;
     private long _rateWindowPackets;
@@ -545,6 +546,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 ? ("Engine offline", "The haptics engine is not running — open DEV view or check SETTINGS.", UiPalette.StatusDisconnected)
                 : IsPairingPending
                     ? ("PC wants to pair — pick the matching number", "Tap the number in FROM YOUR PC that matches the code shown in the PC app. A wrong pick cancels.", UiPalette.StatusWarning)
+                    : _trueGearReleased
+                    ? ("Vest released to PC", "Phone auto-connect is OFF so the PC can connect to the vest directly over Bluetooth. Tap RECONNECT VEST to take it back.", UiPalette.StatusWarning)
                     : IsReceivingEvents && IsVestConnected
                     ? ("Live — haptics are going to the vest", "Events are arriving from the PC and the vest is connected.", UiPalette.StatusConnected)
                     : IsReceivingEvents
@@ -626,6 +629,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         sb.AppendLine(BleDiagnosticsText);
         sb.AppendLine(NetworkStatusText);
         sb.AppendLine(PcLinkDebugText);
+        sb.AppendLine($"Vest release to PC: {(_trueGearReleased ? "ON (auto-connect off)" : "off (phone auto-connect on)")}");
         sb.AppendLine($"{VestLinkStatusText} · {VestBatteryText}");
         sb.AppendLine(EmulatorSummaryText);
         sb.AppendLine($"Safety: {SafetySummaryText} · Peak EMS Q: {PeakChargeUc:F2} µC");
@@ -905,6 +909,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         if (IsPairingPending != dto.PairingPending)
         {
             IsPairingPending = dto.PairingPending;
+            UpdateUserHeadline();
+        }
+        if (_trueGearReleased != dto.TrueGearReleased)
+        {
+            _trueGearReleased = dto.TrueGearReleased;
             UpdateUserHeadline();
         }
         List<string> pairingOptions = dto.PairingPending ? (dto.PairingOptions ?? new List<string>()) : new List<string>();
