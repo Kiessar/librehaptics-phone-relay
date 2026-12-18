@@ -15,6 +15,8 @@ public static class LoomIpcContract
     // UI -> Runtime actions
     public const string ActionStartEngine = "org.librehaptics.action.START_ENGINE";
     public const string ActionStopService = "org.librehaptics.action.STOP_SERVICE";
+    public const string ActionPairingAccept = "org.librehaptics.action.PAIRING_ACCEPT";
+    public const string ActionPairingReject = "org.librehaptics.action.PAIRING_REJECT";
     public const string ActionKillSwitch = "org.librehaptics.action.KILL_SWITCH";
     public const string ActionResetKillSwitch = "org.librehaptics.action.RESET_KILL_SWITCH";
     public const string ActionReloadConfig = "org.librehaptics.action.RELOAD_CONFIG";
@@ -118,6 +120,15 @@ public sealed class LoomServiceStatusDto
     public bool SafetyAntiTetanusResting { get; set; }
     public string TrackedGameProcessName { get; set; } = string.Empty;
     public string GlobalHotkeyStatus { get; set; } = string.Empty;
+
+    // Phone relay: LAN pairing prompt (PC wants to pair -> show code on the phone UI)
+    public bool PairingPending { get; set; }
+    public string PairingCode { get; set; } = string.Empty;
+    public string PairingClient { get; set; } = string.Empty;
+    public string PairingRemote { get; set; } = string.Empty;
+
+    /// <summary>Phone build only: current access key from config (null = not reported). Lets the UI follow a key exchanged by pairing.</summary>
+    public string? IngressAccessKey { get; set; }
     public long BleTotalWrites { get; set; }
     public long BleFailedWrites { get; set; }
     public long BleTimeoutWrites { get; set; }

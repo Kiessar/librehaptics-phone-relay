@@ -90,7 +90,7 @@
                          FontFamily="monospace" FontSize="12" />
               </StackPanel>
               <TextBlock Text="{Binding IdleStopLabel}" Classes="muted" FontSize="11" TextWrapping="Wrap" />
-              <TextBlock Text="Only the TrueGear WS port (:18233) is exposed on WiFi and it requires this key (X-LH-Key header or ?key=). UDP ABI, bHaptics, OWO and CS2 GSI stay loopback-only. Loopback clients (TEST view) never need the key. Press SAVE &amp; APPLY to rebind/apply."
+              <TextBlock Text="While the PC link is on, this phone broadcasts a discovery beacon (UDP 19877) and listens for pairing requests (TCP 18234) so the PC relay app (web UI on http://127.0.0.1:18290) finds it without an IP. Asking to pair shows a 2-digit code here; ACCEPT exchanges a fresh shared key (Diffie-Hellman) and uses it automatically on both sides. Only the TrueGear WS port (:18233) accepts haptics on WiFi and it requires that key (X-LH-Key header or ?key=). UDP ABI, bHaptics, OWO and CS2 GSI stay loopback-only. Press SAVE &amp; APPLY to rebind/apply."
                          Classes="muted"
                          FontSize="11"
                          TextWrapping="Wrap" />

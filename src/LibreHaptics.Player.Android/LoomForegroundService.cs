@@ -52,6 +52,13 @@ public sealed class LoomForegroundService : Service
         IsPhoneRelay = true,
         PlatformSummaryName = "Android Phone Relay"
     };
+
+    // LAN discovery beacon + pairing channel (phone build; active only while the PC link is on)
+    private readonly object _relayFeaturesLock = new();
+    private RelayPairingServer? _pairingServer;
+    private RelayBeaconBroadcaster? _beacon;
+    private string? _relayAccessKey;
+    private bool _relayLanOn;
     private LoomRuntimeHost? _host;
     private AndroidBhapticsBleBridge? _bleBridge;
     private AndroidBhapticsBleBridge? _tactosyLeftBridge;
@@ -282,6 +289,14 @@ public sealed class LoomForegroundService : Service
                 _host?.TriggerEmergencyKillSwitch();
                 UpdateNotification("Haptics stopped");
                 BroadcastStatusIfUiAttached(force: true);
+                break;
+
+            case LoomIpcContract.ActionPairingAccept:
+                _pairingServer?.ResolvePending(true);
+                break;
+
+            case LoomIpcContract.ActionPairingReject:
+                _pairingServer?.ResolvePending(false);
                 break;
 
             case LoomIpcContract.ActionResetKillSwitch:
@@ -597,6 +612,114 @@ public sealed class LoomForegroundService : Service
         {
             ApplyBleBridgesLocked(cfg);
         }
+        SyncRelayFeatures(cfg);
+    }
+
+    /// <summary>Starts/stops the LAN beacon + pairing channel depending on the configured PC-link state.</summary>
+    private void SyncRelayFeatures(PlayerConfig cfg)
+    {
+        try
+        {
+            string bind = (cfg.IngressBindAddress ?? string.Empty).Trim();
+            bool lanOn = cfg.PhoneRelayMode && (bind is "0.0.0.0" or "::");
+            string key = cfg.IngressAccessKey?.Trim() ?? string.Empty;
+            // The PC relay may only reach the pairing/control channel while the user opted into the PC link.
+            lock (_relayFeaturesLock)
+            {
+                _relayAccessKey = cfg.PhoneRelayMode ? key : null;
+                if (lanOn && !_relayLanOn)
+                {
+                    _pairingServer = new RelayPairingServer(OnRelayKeyEstablished, () => BroadcastStatusIfUiAttached(force: true));
+                    _pairingServer.Start();
+                    _beacon = new RelayBeaconBroadcaster(ResolveBeaconId(), ResolveBeaconName());
+                    _beacon.SetHasKey(key.Length > 0);
+                    _beacon.Start();
+                    _relayLanOn = true;
+                }
+                else if (!lanOn && _relayLanOn)
+                {
+                    _pairingServer?.Dispose();
+                    _pairingServer = null;
+                    _beacon?.Dispose();
+                    _beacon = null;
+                    _relayLanOn = false;
+                }
+                else if (lanOn)
+                {
+                    _beacon?.SetHasKey(key.Length > 0);
+                }
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    /// <summary>Pairing accepted on the phone: persist the exchanged key and rebind the TrueGear ingress with it.</summary>
+    private void OnRelayKeyEstablished(string key)
+    {
+        try
+        {
+            PlayerConfig cfg;
+            lock (RuntimeLock)
+            {
+                cfg = LoadConfig();
+                cfg.PhoneRelayMode = true;
+                cfg.IngressAccessKey = key;
+                SaveConfig(cfg);
+            }
+            _host?.ReloadConfig(cfg);
+            lock (_relayFeaturesLock)
+            {
+                _relayAccessKey = key;
+                _beacon?.SetHasKey(true);
+            }
+            BroadcastStatusIfUiAttached(force: true);
+        }
+        catch
+        {
+        }
+    }
+
+    private string ResolveBeaconId()
+    {
+        try
+        {
+            string? androidId = global::Android.Provider.Settings.Secure.GetString(ContentResolver, global::Android.Provider.Settings.Secure.AndroidId);
+            if (!string.IsNullOrWhiteSpace(androidId)) return androidId!.ToLowerInvariant();
+        }
+        catch
+        {
+        }
+        return "lhphone-" + Guid.NewGuid().ToString("N")[..12];
+    }
+
+    private static string ResolveBeaconName()
+    {
+        try
+        {
+            string manufacturer = global::Android.OS.Build.Manufacturer ?? string.Empty;
+            string model = global::Android.OS.Build.Model ?? "Android";
+            return string.IsNullOrWhiteSpace(manufacturer) || model.StartsWith(manufacturer, StringComparison.OrdinalIgnoreCase)
+                ? model
+                : $"{manufacturer} {model}";
+        }
+        catch
+        {
+            return "Android";
+        }
+    }
+
+    private void StopRelayFeatures()
+    {
+        lock (_relayFeaturesLock)
+        {
+            _pairingServer?.Dispose();
+            _pairingServer = null;
+            _beacon?.Dispose();
+            _beacon = null;
+            _relayLanOn = false;
+        }
     }
 
     private void ReloadConfigAndBridges()
@@ -621,6 +744,7 @@ public sealed class LoomForegroundService : Service
             }
 
             ApplyBleBridgesLocked(cfg);
+            SyncRelayFeatures(cfg);
         }
 
         lock (_athSync)
@@ -1098,6 +1222,16 @@ public sealed class LoomForegroundService : Service
                 hardware,
                 out bool isLiveActive);
 
+            RelayPairingServer? pairingServer = _pairingServer;
+            if (pairingServer != null && pairingServer.TryGetPrompt(out string pairingCode, out string pairingClient, out string pairingRemote))
+            {
+                dto.PairingPending = true;
+                dto.PairingCode = pairingCode;
+                dto.PairingClient = pairingClient;
+                dto.PairingRemote = pairingRemote;
+            }
+            dto.IngressAccessKey = _relayAccessKey;
+
             if (_uiAttached)
             {
                 SetStatusTimerInterval(isLiveActive ? UiStatusActiveIntervalMs : UiStatusIdleIntervalMs);
@@ -1286,6 +1420,7 @@ public sealed class LoomForegroundService : Service
         _statusTimer?.Dispose();
         _athTelemetryTimer?.Dispose();
         _idleTimer?.Dispose();
+        StopRelayFeatures();
         StopAudioCaptureInternal(downgradeForeground: false);
         _isForegroundPromoted = false;
 

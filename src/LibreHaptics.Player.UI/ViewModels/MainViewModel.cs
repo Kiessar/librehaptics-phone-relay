@@ -63,7 +63,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty] private string _packetHistoryFilePath = string.Empty;
     [ObservableProperty] private byte[] _liveVestLevels = new byte[42];
     [ObservableProperty] private string _activeVestChannelsText = "ACTIVE: 0/40";
-    [ObservableProperty] private string _appVersionText = "v0.5.8";
+    [ObservableProperty] private string _appVersionText = "v0.5.9";
 
     // --- Debug tab diagnostics ---
     [ObservableProperty] private string _shmStatusText = "SHM: inactive";
@@ -119,6 +119,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty] private string _userCopyFeedbackText = string.Empty;
     [ObservableProperty] private string _idleStopMinutesText = "10";
     [ObservableProperty] private string _idleStopLabel = "Idle auto-stop: stop the background service after 10 min with no haptics input while the app is in the background. 0 = off.";
+    [ObservableProperty] private bool _isPairingPending;
+    [ObservableProperty] private string _pairingCodeText = string.Empty;
+    [ObservableProperty] private string _pairingClientText = string.Empty;
+    private string? _lastDtoAccessKey;
 
     // --- UX round: at-a-glance headline (USER) + extra diagnostics (DEV) ---
     private bool _serviceOnline;
@@ -448,6 +452,20 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         DebugFeedbackText = "Stop requested — background service stops now";
     }
 
+    /// <summary>Phone UI: accept the PC pairing request (derives + stores the shared access key on both sides).</summary>
+    [RelayCommand]
+    private void AcceptPairing()
+    {
+        _runtime?.SendCommand(LoomIpcContract.ActionPairingAccept);
+    }
+
+    /// <summary>Phone UI: decline the PC pairing request.</summary>
+    [RelayCommand]
+    private void DeclinePairing()
+    {
+        _runtime?.SendCommand(LoomIpcContract.ActionPairingReject);
+    }
+
     /// <summary>Restart the background service after a manual or idle auto-stop.</summary>
     [RelayCommand]
     private void StartBackgroundService()
@@ -518,7 +536,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             ? ("Haptics stopped", "Kill switch is on — press RESUME in the top bar to allow output.", UiPalette.StatusWarning)
             : !_serviceOnline
                 ? ("Engine offline", "The haptics engine is not running — open DEV view or check SETTINGS.", UiPalette.StatusDisconnected)
-                : IsReceivingEvents && IsVestConnected
+                : IsPairingPending
+                    ? ($"PC wants to pair — code {PairingCodeText}", "Compare this number with the PC app, then tap ACCEPT in FROM YOUR PC.", UiPalette.StatusWarning)
+                    : IsReceivingEvents && IsVestConnected
                     ? ("Live — haptics are going to the vest", "Events are arriving from the PC and the vest is connected.", UiPalette.StatusConnected)
                     : IsReceivingEvents
                         ? ("Events arriving — vest not connected", "Connect the vest with the button in the VEST card.", UiPalette.StatusWarning)
@@ -589,6 +609,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         sb.AppendLine($"LibreHaptics Phone Relay {AppVersionText} · {PlatformBadgeText} · {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
         sb.AppendLine($"Service: {ServiceBadgeText} · Kill switch: {(KillSwitchActive ? "ENGAGED" : "off")}");
         sb.AppendLine($"Idle auto-stop: {(ParsedIdleStopMinutes < 0 ? "invalid input" : ParsedIdleStopMinutes == 0 ? "OFF" : ParsedIdleStopMinutes + " min")} (background service; phone build)");
+        sb.AppendLine($"LAN pairing: {(IsPairingPending ? $"PENDING code {PairingCodeText} ({PairingClientText})" : "idle")}");
         sb.AppendLine($"Clock: {ClockStatusText} · Voices: {ActiveVoices}");
         sb.AppendLine(UdpStatusText);
         sb.AppendLine(BleDiagnosticsText);
@@ -842,6 +863,25 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         _lastServiceStatusUtc = DateTime.UtcNow;
         OnPropertyChanged(nameof(IsServiceOnline));
         OnPropertyChanged(nameof(IsServiceStopped));
+
+        // LAN pairing prompt forwarded from the service (PC relay wants to pair -> code shown in USER view)
+        if (IsPairingPending != dto.PairingPending)
+        {
+            IsPairingPending = dto.PairingPending;
+            UpdateUserHeadline();
+        }
+        PairingCodeText = dto.PairingPending ? dto.PairingCode : string.Empty;
+        PairingClientText = dto.PairingPending
+            ? (string.IsNullOrWhiteSpace(dto.PairingRemote) ? dto.PairingClient : $"{dto.PairingClient} · {dto.PairingRemote}")
+            : string.Empty;
+
+        // Access key exchanged by the pairing flow arrives via the status snapshot; follow it unless empty (manual edits stay untouched).
+        if (dto.IngressAccessKey is not null && !string.Equals(dto.IngressAccessKey, _lastDtoAccessKey, StringComparison.Ordinal))
+        {
+            _lastDtoAccessKey = dto.IngressAccessKey;
+            if (!string.Equals(IngressAccessKey, dto.IngressAccessKey, StringComparison.Ordinal))
+                IngressAccessKey = dto.IngressAccessKey;
+        }
         _killSwitchEngaged = dto.KillSwitchActive;
 
         ClockStatusText = $"{dto.ClockMode} ({dto.ClockFrequencyHz} Hz)";

@@ -37,7 +37,14 @@ The fork adds the phone app **in parallel** and leaves the upstream Quest app un
   - `Properties/AndroidManifest.xml`: no `screenOrientation` lock (rotates with the phone),
     `resizeableActivity=true`.
   - `LoomForegroundService.cs`: STOP_SERVICE IPC, idle auto-stop timer (IdleStopMinutes),
-    phone capability set (`IsPhoneRelay = true`).
+    LAN beacon + pairing server lifecycle (only while the PC link is on), pairing decision IPC
+    (PAIRING_ACCEPT / PAIRING_REJECT) and status DTO pairing/key fields.
+  - `Services/RelayPairingServer.cs` (TCP 18234 pairing channel: pair_begin -> phone prompt ->
+    accept/reject/timeout -> DH + HMAC proof -> key persisted) and
+    `Services/RelayBeaconBroadcaster.cs` (UDP 19877 broadcast beacon, 2 s cadence, also
+    directed subnet broadcasts).
+  - `LoomRelayProtocol.cs` in Player.Core: shared ports/protocol strings + DH group 14 key
+    exchange, key derivation and phone proof (mirrored in the python relay).
   - Added to `LibreHapticsPlayerLite.sln` (GUID D1F4A8E0-…-100000000006).
 - Shared libraries: changes are additive and **behaviour-gated by
   `PlatformCapabilities.IsPhoneRelay` / `PlayerConfig.PhoneRelayMode`** so desktop and Quest
@@ -68,6 +75,55 @@ The fork adds the phone app **in parallel** and leaves the upstream Quest app un
 Fork branch: `phone-relay` (default branch of the fork). Remote `origin` =
 https://github.com/Kiessar/librehaptics-phone-relay ; upstream stays `upstream` =
 https://github.com/LibreHaptics/LibreHaptics.git ; fork `main` untouched at b416f4a.
+
+## Zero-config PC link: discovery, pairing, key exchange
+
+Ports (mirrored in `src/LibreHaptics.Player.Core/LoomRelayProtocol.cs` and
+`pc-relay/truegear_relay.py` — keep both files in sync):
+
+- UDP 19877 — phone → LAN broadcast beacon (every 2 s while the PC link is on):
+  `{"proto":"lhrelay1","id":…,"name":"<device>","port":18233,"ctl":18234,"hasKey":bool}`.
+  No IP address needs to be typed anywhere.
+- TCP 18234 — phone pairing channel (listens only while the PC link is on).
+- TCP 127.0.0.1:18290 — PC web UI (loopback only, python relay; `--ui-port`).
+- TCP 127.0.0.1:18233 — TrueGear WS port the PC relay serves to mods (unchanged).
+
+Flow:
+
+1. Phone: USER view ⇒ ENABLE PC LINK (or SETTINGS ⇒ PC relay checkbox + SAVE & APPLY).
+   The app binds the TrueGear WS ingress to 0.0.0.0, starts the beacon + pairing listener
+   and shows the endpoint. TURN OFF PC LINK stops both and returns to loopback.
+2. PC: `python truegear_relay.py` (no arguments) and open http://127.0.0.1:18290.
+   The web UI lists the phone from its beacon (name, IP, ONLINE, key set/paired badges).
+3. Click PAIR. The relay picks a random 2-digit verification code (00–99) and a fresh
+   Diffie–Hellman key pair (RFC 3526 group 14, g=2) and sends
+   `{"op":"pair_begin","code":"42","pub":<hex>,"client":<hostname> Relay}` over TCP 18234.
+   The phone's USER view overlays "PC WANTS TO PAIR", the code in large type and the
+   client/IP and offers ACCEPT / DECLINE. The PC web UI shows the same code.
+   Compare the two numbers — if they match, tap ACCEPT on the phone.
+4. On ACCEPT the phone generates its own DH pair, derives
+   `key = hex(SHA-256("lhrelay1-key|" || shared_g_ab(256B BE) || "|" || code || "|" || pcPubHex || "|" || phonePubHex)[0..15])`
+   and answers `{"op":"pair_result","status":"accept","pub":<phone hex>,"proof":HMAC-SHA256(key,"lhrelay1-phone-accept")}`.
+   The PC recomputes the key from its private exponent and verifies the proof. The shared
+   key never crosses the wire. The phone persists it as `IngressAccessKey` and rebinds the
+   TrueGear server with it; the relay stores it in `pairing.json` next to the script and
+   injects `X-LH-Key: <key>` automatically from then on. Both sides are now set up — no
+   manual key copying.
+5. Re-PAIR rotates the key (new DH exchange, phone overwrites its key).
+   FORGET removes the entry on the PC (the phone keeps its key until TURN OFF PC LINK /
+   NEW KEY); DECLINE or a 90 s timeout answers reject/timeout.
+6. Manual mode still works: `python truegear_relay.py <phone-ip> --key <key>` (or the key
+   shown in the phone's USER view) bypasses pairing entirely.
+
+Pairing security: the control listener and beacon are exposed on the LAN only while the PC
+link is enabled. `pair_begin` itself is unauthenticated (it must be, before a key exists),
+so the phone shows code + client + IP and only a local ACCEPT completes the exchange;
+only one request can be pending at a time and it expires after 90 s. The code is chosen by
+the PC and verified by eye, so an attacker who races a `pair_begin` will show their own
+code/IP on the phone — never accept a request you did not just start. Everything is still
+plaintext on the LAN (no TLS): the DH secret is not transmitted, but the derived key then
+travels as the X-LH-Key header on WS upgrades (sniffable) and the beacon reveals the phone
+model name.
 
 ## Security model (phone build only — PhoneRelayMode)
 
@@ -112,13 +168,37 @@ https://github.com/LibreHaptics/LibreHaptics.git ; fork `main` untouched at b416
   phone**, not on the PC. The PC relay carries no audio. ATH auto-pauses 1.5 s while mod
   events arrive.
 
-## UI on the phone (0.5.8)
+## PC relay app (web UI)
+
+`pc-relay/truegear_relay.py` is a single Python 3 stdlib file (no pip packages) that is both
+the TCP relay and its control panel:
+
+- Relay: 127.0.0.1:18233 → selected/paired phone, injects the current key (from pairing
+  or legacy `--key`); returns 503 when no phone is selected/paired yet, 502 if the phone
+  is unreachable.
+- Discovery: binds UDP 19877 and lists beacons (online = seen in the last 8 s).
+- Pairing: runs the DH/code handshake against TCP 18234, stores `pairing.json`
+  (`selected`, `paired: {id: {name, key, last_ip}}`) next to the script.
+- Web UI (http://127.0.0.1:18290, loopback only): phone list with PAIR / RE-PAIR / USE /
+  FORGET, pairing card with the big 2-digit code and state (connecting / waiting_approval /
+  accepted / rejected / timeout / error), test vibration controls (FRONT PULSE, BACK PULSE,
+  ALL SHAKE, CENTER THUMP, STOP ALL, intensity 1–150, duration 50–1500 ms) and the live
+  activity log. Test vibrations are real TrueGear effects sent with a minimal WS client to
+  the relay's own 127.0.0.1:18233 port, so they exercise key injection + forwarding +
+  phone emulator end-to-end and report refusal (e.g. 401) back to the UI.
+- Flags: `--ui-port`, `--no-ui`, `--discovery-port`, `--control-port`, `--store`,
+  `--listen-port`, `--phone-port`, legacy `[phone] [--key]` and `--udp`.
+
+## UI on the phone (0.5.9)
 
 - Opens in USER view: colour-coded headline strip + pulsing dot while events arrive, three
   cards — EVENTS FROM PC (RECEIVING / WAITING / IDLE, count, last-event age), VEST (link +
   battery, CONNECT BLE while unpaired), FROM YOUR PC (ENABLE PC LINK -> ws://ip:18233,
   ACCESS KEY, relay command, COPY COMMAND, TURN OFF PC LINK; missing-key state offers
   CREATE ACCESS KEY) — plus battery footer ("Auto-sleep: N min idle" + STOP/START SERVICE).
+  When a PC asks to pair, an amber overlay covers the FROM YOUR PC card: "PC WANTS TO PAIR",
+  the 2-digit code in 44 px mono, client · IP, ACCEPT / DECLINE; the headline also reads
+  "PC wants to pair — code NN".
 - Top bar: USER / DEV switch (phone only), STOP HAPTICS/RESUME, DEV telemetry strip with
   PC/VEST LEDs.
 - DEV console: original sidebar + MODS/ATH/DEBUG/TEST/SETTINGS tabs; DEBUG (phone variant)
@@ -136,27 +216,41 @@ https://github.com/LibreHaptics/LibreHaptics.git ; fork `main` untouched at b416
 workload in `E:/dev/android-toolchain`, JDK 17, Android SDK 34; signing
 `E:/dev/librehaptics-phone/keys/phone-relay.keystore`).
 
-Built 2026-12-18: `dist/librehaptics-phone-relay-0.5.8.apk` (17.5 MB, arm64-v8a, minSdk 29,
-targetSdk 34, versionName 0.5.8 / versionCode 6, label "LibreHaptics Phone Relay", launchable
+Built 2026-12-18: `dist/librehaptics-phone-relay-0.5.9.apk` (17.6 MB, arm64-v8a, minSdk 29,
+targetSdk 34, versionName 0.5.9 / versionCode 7, label "LibreHaptics Phone Relay", launchable
 `org.librehaptics.player.android.MainActivity`, ApplicationId `org.librehaptics.player.phone`,
 0 warnings / 0 errors).
 
 ## Use
 
-1. Install `dist/librehaptics-phone-relay-0.5.8.apk` (adb install -r or copy to phone).
-   Note: activity name changed (Quest -> Android) so an existing 0.5.7 home-screen shortcut
+1. Install `dist/librehaptics-phone-relay-0.5.9.apk` (adb install -r or copy to phone).
+   Note: activity name changed (Quest -> Android) in 0.5.8 so an older home-screen shortcut
    is stale; the app updates in place because ApplicationId + signing key are unchanged.
 2. Start the app, pair the TrueGear vest (USER view CONNECT BLE, or DEV sidebar), tap
    ENABLE PC LINK in FROM YOUR PC (or tick the SETTINGS box and SAVE & APPLY).
-3. Copy the relay command from the USER view, or run on the PC
-   `python truegear_relay.py <phone-ip> --key <key>` (close TrueGear Player first; it holds
-   18233). Phone and PC on the same WiFi.
-4. Launch the game/mod. USER view should flip to "Live — haptics are going to the vest";
+3. On the PC run `python truegear_relay.py` (close TrueGear Player first; it holds 18233)
+   and open http://127.0.0.1:18290. The phone appears from its beacon — click PAIR, check
+   that the 2-digit code shown on the phone matches the PC, tap ACCEPT. Both sides now hold
+   the exchanged key; the relay uses it automatically.
+4. Optional: click FRONT PULSE / BACK PULSE / ALL SHAKE / CENTER THUMP in the web UI to
+   confirm the vest responds through the relay (STOP ALL cancels). Legacy manual mode:
+   `python truegear_relay.py <phone-ip> --key <key>` still works.
+5. Launch the game/mod. USER view should flip to "Live — haptics are going to the vest";
    DEV -> DEBUG shows the PC link line and evt/min.
 
 ## Verification status
 
-- Verified (0.5.8): `git diff b416f4a -- src/LibreHaptics.Player.Quest` empty (Quest
+- Verified (0.5.9): C#<->Python DH/key-derivation interop on a fixed vector (public value,
+  derived key and phone proof byte-identical); the real C# `RelayPairingServer` compiled
+  for net8 and driven by a Python PC client: ack pending, prompt has code+client+remote,
+  accept result, proof verifies, both sides store the same key, reject path returns reject
+  and no key (7/7 PASS). PC relay end-to-end against a mock phone (UDP beacon, TCP control
+  server, WS server): beacon discovered, web UI served, no-target test refuses (502), pair
+  accepted with a 2-digit code, both sides derive the same key, selected phone persisted,
+  test send ok with `X-LH-Key` injected, wire decodes to `play_effect_by_content` with
+  front indices 0..19 / intensity 75 / 400 ms, `stop_all` delivered, raw mod-style WS
+  connection forwarded with 101 (12/12 PASS; harnesses in the dev scratch dir, not in repo).
+- Verified (0.5.8 structural): `git diff b416f4a -- src/LibreHaptics.Player.Quest` empty (Quest
   untouched); Quest project still builds Debug (0 warnings, 0 errors) with the shared
   libraries + gated UI; Android project builds Release (0/0); aapt2: package
   org.librehaptics.player.phone, versionCode 6, versionName 0.5.8, label "LibreHaptics Phone
@@ -175,6 +269,10 @@ targetSdk 34, versionName 0.5.8 / versionCode 6, label "LibreHaptics Phone Relay
 - The Android project is a full copy of the Quest host app; upstream fixes to that host need
   to be mirrored into `LibreHaptics.Player.Android` manually.
 - UI is still the landscape Quest canvas; rotation is unlocked but portrait is cramped.
-- No mDNS discovery (IP entered manually). Relay `--udp` legacy.
+- Relay `--udp` legacy. `pairing.json` is runtime state next to the script - delete it to
+  forget all paired phones on the PC (also revoke on the phone with NEW KEY / TURN OFF).
+- On a real phone the UDP broadcast beacon path (255.255.255.255 + directed subnet
+  broadcasts) and the pairing prompt overlay are untested; some OEM WiFi stacks restrict
+  broadcast sends - if no beacon arrives, fall back to the manual IP+key mode.
 - Dev signing keystore + password are in the public repo (anyone can sign this app id).
 - Not verified on a physical Quest that the restored UI renders identically to upstream.

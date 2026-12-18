@@ -83,6 +83,7 @@
 
       <!-- FROM YOUR PC -->
       <Border Grid.Column="2" Classes="card" Padding="12">
+        <Panel VerticalAlignment="Center">
         <StackPanel Spacing="6" VerticalAlignment="Center">
           <TextBlock Text="FROM YOUR PC" Classes="section" />
 
@@ -124,6 +125,27 @@
                     Command="{Binding DisableLanRelayCommand}" HorizontalAlignment="Stretch" />
           </StackPanel>
         </StackPanel>
+
+          <!-- Overlay: PC relay wants to pair -> show the 2-digit verification code -->
+          <Border IsVisible="{Binding IsPairingPending}" Background="#2A1608"
+                  BorderBrush="#F59E0B" BorderThickness="1" CornerRadius="4" Padding="10,8">
+            <StackPanel Spacing="2" HorizontalAlignment="Center">
+              <TextBlock Text="PC WANTS TO PAIR" Classes="section" Foreground="#F59E0B" HorizontalAlignment="Center" />
+              <TextBlock Text="{Binding PairingCodeText}" FontSize="44" FontWeight="Bold" FontFamily="monospace"
+                         Foreground="#F59E0B" HorizontalAlignment="Center" />
+              <TextBlock Text="Accept only if this number matches the PC app" FontSize="10" FontFamily="monospace"
+                         Foreground="{StaticResource LhTextSecondary}" HorizontalAlignment="Center" TextWrapping="Wrap" />
+              <TextBlock Text="{Binding PairingClientText}" FontSize="10" FontFamily="monospace"
+                         Foreground="{StaticResource LhTextMuted}" HorizontalAlignment="Center" TextWrapping="Wrap" />
+              <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Center" Margin="0,6,0,0">
+                <Button Classes="lh-btn-primary" Content="ACCEPT" MinHeight="34" MinWidth="90"
+                        Command="{Binding AcceptPairingCommand}" />
+                <Button Classes="lh-btn" Content="DECLINE" MinHeight="34" MinWidth="90"
+                        Command="{Binding DeclinePairingCommand}" />
+              </StackPanel>
+            </StackPanel>
+          </Border>
+        </Panel>
       </Border>
 
     </Grid>
