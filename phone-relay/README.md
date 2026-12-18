@@ -189,7 +189,7 @@ the TCP relay and its control panel:
 - Flags: `--ui-port`, `--no-ui`, `--discovery-port`, `--control-port`, `--store`,
   `--listen-port`, `--phone-port`, legacy `[phone] [--key]` and `--udp`.
 
-## UI on the phone (0.5.9)
+## UI on the phone (0.5.10)
 
 - Opens in USER view: colour-coded headline strip + pulsing dot while events arrive, three
   cards — EVENTS FROM PC (RECEIVING / WAITING / IDLE, count, last-event age), VEST (link +
@@ -199,6 +199,7 @@ the TCP relay and its control panel:
   When a PC asks to pair, an amber overlay covers the FROM YOUR PC card: "PC WANTS TO PAIR",
   the 2-digit code in 44 px mono, client · IP, ACCEPT / DECLINE; the headline also reads
   "PC wants to pair — code NN".
+- Portrait/narrow layout: below 640 DIPs width the three state cards (EVENTS FROM PC, VEST, FROM YOUR PC) switch from 3 side-by-side columns to a vertical stack (EVENTS -> VEST -> FROM YOUR PC), and the battery footer turns vertical; re-evaluated on every SizeChanged (rotation).
 - Top bar: USER / DEV switch (phone only), STOP HAPTICS/RESUME, DEV telemetry strip with
   PC/VEST LEDs.
 - DEV console: original sidebar + MODS/ATH/DEBUG/TEST/SETTINGS tabs; DEBUG (phone variant)
@@ -216,14 +217,14 @@ the TCP relay and its control panel:
 workload in `E:/dev/android-toolchain`, JDK 17, Android SDK 34; signing
 `E:/dev/librehaptics-phone/keys/phone-relay.keystore`).
 
-Built 2026-12-18: `dist/librehaptics-phone-relay-0.5.9.apk` (17.6 MB, arm64-v8a, minSdk 29,
-targetSdk 34, versionName 0.5.9 / versionCode 7, label "LibreHaptics Phone Relay", launchable
+Built 2026-12-18: `dist/librehaptics-phone-relay-0.5.10.apk` (17.6 MB, arm64-v8a, minSdk 29,
+targetSdk 34, versionName 0.5.10 / versionCode 8, label "LibreHaptics Phone Relay", launchable
 `org.librehaptics.player.android.MainActivity`, ApplicationId `org.librehaptics.player.phone`,
 0 warnings / 0 errors).
 
 ## Use
 
-1. Install `dist/librehaptics-phone-relay-0.5.9.apk` (adb install -r or copy to phone).
+1. Install `dist/librehaptics-phone-relay-0.5.10.apk` (adb install -r or copy to phone).
    Note: activity name changed (Quest -> Android) in 0.5.8 so an older home-screen shortcut
    is stale; the app updates in place because ApplicationId + signing key are unchanged.
 2. Start the app, pair the TrueGear vest (USER view CONNECT BLE, or DEV sidebar), tap
@@ -240,6 +241,7 @@ targetSdk 34, versionName 0.5.9 / versionCode 7, label "LibreHaptics Phone Relay
 
 ## Verification status
 
+- Verified (0.5.10): Android Release build 0/0 after the responsive USER-view layout (see below); aapt2 shows versionName 0.5.10 / versionCode 8.
 - Verified (0.5.9): C#<->Python DH/key-derivation interop on a fixed vector (public value,
   derived key and phone proof byte-identical); the real C# `RelayPairingServer` compiled
   for net8 and driven by a Python PC client: ack pending, prompt has code+client+remote,
@@ -268,7 +270,7 @@ targetSdk 34, versionName 0.5.9 / versionCode 7, label "LibreHaptics Phone Relay
 
 - The Android project is a full copy of the Quest host app; upstream fixes to that host need
   to be mirrored into `LibreHaptics.Player.Android` manually.
-- UI is still the landscape Quest canvas; rotation is unlocked but portrait is cramped.
+- DEV console tabs are still the landscape Quest canvas; rotation is unlocked but only the USER view is responsive (portrait stacking not yet checked on a physical phone).
 - Relay `--udp` legacy. `pairing.json` is runtime state next to the script - delete it to
   forget all paired phones on the PC (also revoke on the phone with NEW KEY / TURN OFF).
 - On a real phone the UDP broadcast beacon path (255.255.255.255 + directed subnet
