@@ -82,16 +82,21 @@ Ports (mirrored in `src/LibreHaptics.Player.Core/LoomRelayProtocol.cs` and
 `pc-relay/truegear_relay.py` — keep both files in sync):
 
 - UDP 19877 — phone → LAN broadcast beacon (every 2 s while the PC link is on):
-  `{"proto":"lhrelay1","id":…,"name":"<device>","port":18233,"ctl":18234,"hasKey":bool}`.
-  No IP address needs to be typed anywhere.
-- TCP 18234 — phone pairing channel (listens only while the PC link is on).
+  `{"proto":"lhrelay1","id":…,"name":"<device>","port":18233,"ctl":18234,"hasKey":bool,"v6":[…global/ULA IPv6…]}`.
+  Sent both as IPv4 broadcast (255.255.255.255 + directed subnet broadcasts) and as IPv6
+  all-nodes link-local multicast `ff02::1` on every IPv6-capable interface. The relay binds
+  UDP 19877 on both `0.0.0.0` and `::` (joins ff02::1 on every interface). No IP address
+  needs to be typed anywhere; IPv6 works on IPv6-only networks too.
+- TCP 18234 — phone pairing channel (dual-stack listener: IPv4 + IPv6; listens only while
+  the PC link is on).
 - TCP 127.0.0.1:18290 — PC web UI (loopback only, python relay; `--ui-port`).
 - TCP 127.0.0.1:18233 — TrueGear WS port the PC relay serves to mods (unchanged).
 
 Flow:
 
 1. Phone: USER view ⇒ ENABLE PC LINK (or SETTINGS ⇒ PC relay checkbox + SAVE & APPLY).
-   The app binds the TrueGear WS ingress to 0.0.0.0, starts the beacon + pairing listener
+   The app binds the TrueGear WS ingress dual-stack (IPv6Any with DualMode: IPv4 + IPv6 on
+   the same socket), starts the beacon + pairing listener
    and shows the endpoint. TURN OFF PC LINK stops both and returns to loopback.
 2. PC: `python truegear_relay.py` (no arguments) and open http://127.0.0.1:18290.
    The web UI lists the phone from its beacon (name, IP, ONLINE, key set/paired badges).
@@ -177,12 +182,14 @@ model name.
 `pc-relay/truegear_relay.py` is a single Python 3 stdlib file (no pip packages) that is both
 the TCP relay and its control panel:
 
-- Relay: 127.0.0.1:18233 → selected/paired phone, injects the current key (from pairing
-  or legacy `--key`); returns 503 when no phone is selected/paired yet, 502 if the phone
-  is unreachable.
-- Discovery: binds UDP 19877 and lists beacons (online = seen in the last 8 s).
+- Relay: 127.0.0.1:18233 → selected/paired phone (IPv4 or IPv6, including link-local
+  with scope id), injects the current key (from pairing or legacy `--key`); returns 503
+  when no phone is selected/paired yet, 502 if the phone is unreachable.
+- Discovery: binds UDP 19877 on IPv4 + IPv6 and lists beacons (online = seen in the last 8 s).
+  Target choice: fresh IPv4 first, IPv6 otherwise; `--prefer-ipv6` reverses that when a phone
+  advertises both. IPv6 learned from the IPv6 beacon source or the beacon's `v6` field.
 - Pairing: runs the DH/code handshake against TCP 18234, stores `pairing.json`
-  (`selected`, `paired: {id: {name, key, last_ip}}`) next to the script.
+  (`selected`, `paired: {id: {name, key, last_ip, last_scope, last_family}}`) next to the script.
 - Web UI (http://127.0.0.1:18290, loopback only): phone list with PAIR / RE-PAIR / USE /
   FORGET, pairing card with the big 2-digit code and state (connecting / waiting_approval /
   accepted / rejected / timeout / error), test vibration controls (FRONT PULSE, BACK PULSE,
@@ -192,7 +199,8 @@ the TCP relay and its control panel:
   phone emulator end-to-end and report refusal (e.g. 401) back to the UI.
 - Flags: `--ui-port`, `--no-ui`, `--discovery-port`, `--control-port`, `--store`,
   `--listen-port`, `--phone-port`, `--route auto|phone|librehaptics`, `--lh-host`, `--lh-port`,
-  `--bhaptics-port`, `--bhaptics-legacy-port`, legacy `[phone] [--key]` and `--udp`.
+  `--bhaptics-port`, `--bhaptics-legacy-port`, `--prefer-ipv6`, legacy `[phone] [--key]` and
+  `--udp`.
 
 ## Unified route: LibreHaptics desktop + bHaptics bridge
 
@@ -235,7 +243,7 @@ Default `--route auto`: the relay scans for a running LibreHaptics desktop proce
   `.tact` key playback approximates the original ADSR scheduler (spatial hints + layer
   freq/decay + path keyframe timing, intensity passed as energy, duration → `decay_ms`).
 
-## UI on the phone (0.5.11)
+## UI on the phone (0.5.12)
 
 - Opens in USER view: colour-coded headline strip + pulsing dot while events arrive, three
   cards — EVENTS FROM PC (RECEIVING / WAITING / IDLE, count, last-event age), VEST (link +
@@ -264,14 +272,14 @@ Default `--route auto`: the relay scans for a running LibreHaptics desktop proce
 workload in `E:/dev/android-toolchain`, JDK 17, Android SDK 34; signing
 `E:/dev/librehaptics-phone/keys/phone-relay.keystore`).
 
-Built 2026-12-18: `dist/librehaptics-phone-relay-0.5.11.apk` (17.6 MB, arm64-v8a, minSdk 29,
-targetSdk 34, versionName 0.5.11 / versionCode 9, label "LibreHaptics Phone Relay", launchable
+Built 2026-12-18: `dist/librehaptics-phone-relay-0.5.12.apk` (17.6 MB, arm64-v8a, minSdk 29,
+targetSdk 34, versionName 0.5.12 / versionCode 10, label "LibreHaptics Phone Relay", launchable
 `org.librehaptics.player.android.MainActivity`, ApplicationId `org.librehaptics.player.phone`,
 0 warnings / 0 errors).
 
 ## Use
 
-1. Install `dist/librehaptics-phone-relay-0.5.11.apk` (adb install -r or copy to phone).
+1. Install `dist/librehaptics-phone-relay-0.5.12.apk` (adb install -r or copy to phone).
    Note: activity name changed (Quest -> Android) in 0.5.8 so an older home-screen shortcut
    is stale; the app updates in place because ApplicationId + signing key are unchanged.
 2. Start the app, pair the TrueGear vest (USER view CONNECT BLE, or DEV sidebar), tap
@@ -288,6 +296,18 @@ targetSdk 34, versionName 0.5.11 / versionCode 9, label "LibreHaptics Phone Rela
 
 ## Verification status
 
+- Verified (IPv6, 0.5.12): PC relay IPv6 end-to-end over `::1` (9/9 PASS): IPv6 UDP beacon
+  discovered with no IPv4 on that id, address chosen ::1 / family 6, paired over IPv6
+  (proof verified, same key, pairing.json last_family=6), /api/test effect proxied to the
+  IPv6 phone WS with X-LH-Key, raw mod WS forwarded to the IPv6 target. Address selection
+  unit checks: IPv4 preferred when both fresh, `--prefer-ipv6` reverses, IPv4 beacon's `v6`
+  field used after IPv4 is lost, link-local source keeps scope id (fe80::1234 scope 7),
+  advertised global v6 preferred over link-local. Old IPv4 relay e2e still 12/12.
+  Real C# code on net8: `RelayPairingServer` (now IPv6Any DualMode) accepted pairing from
+  IPv4 (mapped loopback, remote 127.0.0.1) and IPv6 ::1 (remote ::1), 12/12 checks + IPv6
+  proof/key match; `VirtualTrueGearServer` bound IPv6Any with DualMode answered 101 to
+  both `127.0.0.1` (mapped loopback passes IsLoopbackAddress) and `::1` without key.
+  Android build 0/0; aapt2 versionName 0.5.12 / versionCode 10.
 - Verified (PC relay unified route): LH packet builder byte-identical to C#
   `LH_EventPacket.CreateKinetic` / `CreateStopByHash` on fixed inputs; FNV-1a control
   vectors match. Real LibreHaptics `LoomLiteEngine` + `UdpEventReceiver` scratch harness
@@ -339,6 +359,11 @@ targetSdk 34, versionName 0.5.11 / versionCode 9, label "LibreHaptics Phone Rela
   (dotnet.exe host) is not recognized - use `--route librehaptics`. Real-desktop end-to-end
   (actual LibreHaptics GUI + relay + game) is untested; the Loom engine harness covers the UDP
   packet path. bHaptics SDK2/TLS and registered key-timing fidelity are best-effort.
+- IPv6 on a real WiFi LAN is untested: Android ff02::1 multicast beacon send (`CHANGE_WIFI_MULTICAST_STATE`
+  added), relay multicast join on Windows/Linux, and link-local `fe80::…%scope` connects are
+  exercised only over `::1` here. Android dual-stack listeners were compiled and verified on
+  desktop net8, not on a phone. Local LibreHaptics UDP ingress, bHaptics ports and the web UI
+  remain IPv4 loopback (only `--lh-host` accepts IPv6 if upstream is changed to listen there).
 - Not verified on hardware: no phone/vest attached, BLE pairing, LAN connectivity, idle
   auto-stop firing with screen off, UI rendering/rotation on a phone, Quest rendering of the
   restored UI.

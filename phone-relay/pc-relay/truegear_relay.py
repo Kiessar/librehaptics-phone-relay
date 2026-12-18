@@ -114,9 +114,11 @@ def phone_proof(key_hex: str) -> str:
 
 class RelayState:
     def __init__(self, store_path: str, listen_port: int, phone_port: int, ui_port: int,
-                 discovery_port: int, control_port: int, manual_phone: str | None, manual_key: str | None):
+                 discovery_port: int, control_port: int, manual_phone: str | None, manual_key: str | None,
+                 prefer_ipv6: bool = False):
         self.lock = threading.RLock()
         self.store_path = store_path
+        self.prefer_ipv6 = prefer_ipv6
         self.listen_port = listen_port
         self.phone_port = phone_port
         self.ui_port = ui_port
@@ -140,7 +142,10 @@ class RelayState:
                 paired = data.get("paired")
                 if isinstance(paired, dict):
                     self.paired = {str(k): {"name": str(v.get("name") or k), "key": str(v.get("key") or ""),
-                                            "last_ip": str(v.get("last_ip") or "")}
+                                            "last_ip": str(v.get("last_ip") or ""),
+                                            "last_scope": int(v.get("last_scope") or 0),
+                                            "last_family": str(v.get("last_family") or
+                                                               ("6" if ":" in str(v.get("last_ip") or "") else "4"))}
                                    for k, v in paired.items() if isinstance(v, dict) and v.get("key")}
                 sel = data.get("selected")
                 self.selected_id = str(sel) if sel else None
@@ -167,8 +172,28 @@ class RelayState:
             self.logs.append(line)
         print(line, flush=True)
 
-    # ---- discovery bookkeeping
-    def update_phone(self, info: dict, ip: str) -> bool:
+    # ---- discovery bookkeeping (IPv4 + IPv6 beacons share one record)
+    def effective_address(self, phone: dict, now: float | None = None) -> tuple[str | None, int, str]:
+        """Picks the address to reach a phone: fresh IPv4 first, fresh IPv6 otherwise (reversed with --prefer-ipv6)."""
+        now = time.time() if now is None else now
+        ip4 = phone.get("ip4") or ""
+        ip6 = phone.get("ip6") or ""
+        fresh4 = bool(ip4) and now - float(phone.get("ip4_ts") or 0.0) < DISCOVERY_FRESH_SECONDS
+        fresh6 = bool(ip6) and now - float(phone.get("ip6_ts") or 0.0) < DISCOVERY_FRESH_SECONDS
+        scope6 = int(phone.get("scope6") or 0)
+        if self.prefer_ipv6 and fresh6:
+            return ip6, scope6, "6"
+        if fresh4:
+            return ip4, 0, "4"
+        if fresh6:
+            return ip6, scope6, "6"
+        if ip4:
+            return ip4, 0, "4"
+        if ip6:
+            return ip6, scope6, "6"
+        return None, 0, "4"
+
+    def update_phone(self, info: dict, ip: str, family: str = "4", scope: int = 0) -> bool:
         pid = str(info.get("id") or "").strip().lower()
         if not pid:
             return False
@@ -179,12 +204,48 @@ class RelayState:
             port, ctl = TRUEGEAR_WS_PORT, self.control_port
         name = str(info.get("name") or "Android")[:48]
         now = time.time()
+        # IPv6 addresses advertised inside the beacon (usable even when only the IPv4 beacon arrives)
+        v6_adv: list[str] = []
+        raw_v6 = info.get("v6") or []
+        if isinstance(raw_v6, list):
+            for item in raw_v6[:6]:
+                if not isinstance(item, str):
+                    continue
+                cand = item.strip()
+                try:
+                    socket.inet_pton(socket.AF_INET6, cand)
+                except OSError:
+                    continue
+                low = cand.lower()
+                if low == "::1" or low.startswith("fe80"):
+                    continue
+                if cand not in v6_adv:
+                    v6_adv.append(cand)
         with self.lock:
-            old = self.phones.get(pid)
-            changed = old is None or old.get("ip") != ip or old.get("name") != name
-            self.phones[pid] = {"id": pid, "name": name, "ip": ip, "port": port, "ctl": ctl,
-                                "hasKey": bool(info.get("hasKey")), "last_seen": now}
-        return changed
+            old = self.phones.get(pid) or {}
+            old_eff = self.effective_address(old, now)[0] if old else None
+            rec = {
+                "id": pid, "name": name, "port": port, "ctl": ctl, "hasKey": bool(info.get("hasKey")),
+                "last_seen": now,
+                "ip4": old.get("ip4") or "", "ip4_ts": float(old.get("ip4_ts") or 0.0),
+                "ip6": old.get("ip6") or "", "ip6_ts": float(old.get("ip6_ts") or 0.0),
+                "scope6": int(old.get("scope6") or 0),
+            }
+            if family == "6":
+                link_local = str(ip).lower().startswith("fe80")
+                if link_local and v6_adv:
+                    # prefer the advertised routable/ULA address over the link-local source
+                    rec["ip6"], rec["scope6"] = v6_adv[0], 0
+                else:
+                    rec["ip6"], rec["scope6"] = ip, int(scope or 0) if link_local else 0
+                rec["ip6_ts"] = now
+            else:
+                rec["ip4"], rec["ip4_ts"] = ip, now
+                if v6_adv:
+                    rec["ip6"], rec["scope6"], rec["ip6_ts"] = v6_adv[0], 0, now
+            self.phones[pid] = rec
+            new_eff = self.effective_address(rec, now)[0]
+        return old.get("id") is None or old_eff != new_eff or old.get("name") != name
 
     # ---- target resolution used by the TCP relay and the test sender
     def resolve_target(self) -> dict | None:
@@ -193,12 +254,21 @@ class RelayState:
             if self.selected_id and self.selected_id in self.paired:
                 rec = self.paired[self.selected_id]
                 ph = self.phones.get(self.selected_id)
-                ip = ph["ip"] if ph and (now - ph["last_seen"] < DISCOVERY_FRESH_SECONDS) else rec.get("last_ip")
+                ip: str | None = None
+                scope, family = 0, "4"
+                if ph is not None and now - ph["last_seen"] < DISCOVERY_FRESH_SECONDS:
+                    ip, scope, family = self.effective_address(ph, now)
+                if not ip:
+                    ip = rec.get("last_ip") or None
+                    scope = int(rec.get("last_scope") or 0)
+                    family = str(rec.get("last_family") or ("6" if ":" in (ip or "") else "4"))
                 if ip:
-                    return {"id": self.selected_id, "ip": ip, "port": self.phone_port,
-                            "key": rec["key"], "name": rec.get("name") or ip, "source": "paired"}
+                    return {"id": self.selected_id, "ip": ip, "scope": scope, "family": family,
+                            "port": self.phone_port, "key": rec["key"], "name": rec.get("name") or ip,
+                            "source": "paired"}
             if self.manual_phone:
-                return {"id": None, "ip": self.manual_phone, "port": self.phone_port,
+                fam = "6" if ":" in self.manual_phone else "4"
+                return {"id": None, "ip": self.manual_phone, "scope": 0, "family": fam, "port": self.phone_port,
                         "key": self.manual_key, "name": self.manual_phone, "source": "manual"}
         return None
 
@@ -207,31 +277,69 @@ class RelayState:
         with self.lock:
             phones = []
             for pid, p in self.phones.items():
-                phones.append({"id": pid, "name": p["name"], "ip": p["ip"], "port": p["port"], "ctl": p["ctl"],
+                eff_ip, eff_scope, eff_fam = self.effective_address(p, now)
+                fresh4 = bool(p.get("ip4")) and now - float(p.get("ip4_ts") or 0.0) < DISCOVERY_FRESH_SECONDS
+                fresh6 = bool(p.get("ip6")) and now - float(p.get("ip6_ts") or 0.0) < DISCOVERY_FRESH_SECONDS
+                phones.append({"id": pid, "name": p["name"], "ip": eff_ip or p.get("ip4") or p.get("ip6") or "?",
+                               "ip4": p.get("ip4") if fresh4 else "", "ip6": p.get("ip6") if fresh6 else "",
+                               "family": eff_fam, "scope": eff_scope, "port": p["port"], "ctl": p["ctl"],
                                "hasKey": p["hasKey"], "online": now - p["last_seen"] < DISCOVERY_FRESH_SECONDS,
                                "paired": pid in self.paired, "selected": pid == self.selected_id,
                                "last_seen_age": round(now - p["last_seen"], 1)})
             for pid, rec in self.paired.items():
                 if pid not in self.phones:
-                    phones.append({"id": pid, "name": rec.get("name") or pid, "ip": rec.get("last_ip") or "?",
-                                   "port": self.phone_port, "ctl": self.control_port, "hasKey": True,
-                                   "online": False, "paired": True, "selected": pid == self.selected_id,
-                                   "last_seen_age": None})
+                    last_ip = rec.get("last_ip") or "?"
+                    phones.append({"id": pid, "name": rec.get("name") or pid, "ip": last_ip, "ip4": "", "ip6": "",
+                                   "family": str(rec.get("last_family") or ("6" if ":" in last_ip else "4")),
+                                   "scope": int(rec.get("last_scope") or 0), "port": self.phone_port,
+                                   "ctl": self.control_port, "hasKey": True, "online": False, "paired": True,
+                                   "selected": pid == self.selected_id, "last_seen_age": None})
             phones.sort(key=lambda p: (not p["online"], p["name"].lower()))
             target = self.resolve_target()
             return {
                 "protocol": PROTOCOL, "ui_port": self.ui_port, "listen_port": self.listen_port,
                 "discovery_port": self.discovery_port, "control_port": self.control_port,
                 "phones": phones,
-                "target": ({"id": target["id"], "name": target["name"], "ip": target["ip"],
-                            "source": target["source"]} if target else None),
+                "target": ({"id": target["id"], "name": target["name"], "ip": target["ip"], "scope": target.get("scope", 0),
+                            "family": target.get("family", "4"), "source": target["source"]} if target else None),
                 "pairing": dict(self.pairing),
                 "logs": list(self.logs),
                 "router": self.router.describe() if getattr(self, "router", None) is not None else None,
             }
 
 
+def tcp_connect(host: str, port: int, timeout: float = 5.0, scope: int = 0) -> socket.socket:
+    """connect() that also works for IPv6 literals and link-local addresses (scope/zone id)."""
+    if ":" not in (host or ""):
+        return socket.create_connection((host, port), timeout=timeout)
+    infos = socket.getaddrinfo(host, port, socket.AF_INET6, socket.SOCK_STREAM, 0, socket.AI_NUMERICHOST)
+    last: OSError | None = None
+    for fam, stype, proto, _canon, sa in infos:
+        sock = None
+        try:
+            sock = socket.socket(fam, stype, proto)
+            sock.settimeout(timeout)
+            zone = int(scope) if scope else (int(sa[3]) if len(sa) > 3 else 0)
+            sock.connect((sa[0], sa[1], 0, zone))
+            return sock
+        except OSError as exc:
+            last = exc
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+    raise last or OSError(f"cannot connect to {host}:{port}")
+
+
+def display_addr(ip: str | None, scope: int = 0) -> str:
+    if ip and ":" in ip:
+        return f"[{ip}]" + (f"%{scope}" if scope and "%" not in ip else "")
+    return ip or "?"
+
+
 def discovery_loop(state: RelayState, stop: threading.Event) -> None:
+    threading.Thread(target=discovery_loop_v6, args=(state, stop), daemon=True, name="discovery6").start()
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
@@ -240,7 +348,7 @@ def discovery_loop(state: RelayState, stop: threading.Event) -> None:
         print(f"[discovery] cannot bind UDP {state.discovery_port}: {exc} (beacon discovery off)", flush=True)
         return
     sock.settimeout(0.5)
-    print(f"[discovery] listening for beacons on UDP {state.discovery_port}", flush=True)
+    print(f"[discovery] listening for beacons on UDP {state.discovery_port} (IPv4 broadcast, IPv6 ff02::1)", flush=True)
     while not stop.is_set():
         try:
             data, addr = sock.recvfrom(4096)
@@ -254,8 +362,52 @@ def discovery_loop(state: RelayState, stop: threading.Event) -> None:
             continue
         if not isinstance(info, dict) or info.get("proto") != PROTOCOL:
             continue
-        if state.update_phone(info, addr[0]):
+        if state.update_phone(info, addr[0], family="4", scope=0):
             state.log(f"discovered {info.get('name') or info.get('id')} at {addr[0]}")
+    sock.close()
+
+
+def discovery_loop_v6(state: RelayState, stop: threading.Event) -> None:
+    """IPv6 discovery: beacons sent to the all-nodes link-local multicast group ff02::1."""
+    try:
+        sock = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        except OSError:
+            pass
+        sock.bind(("::", state.discovery_port))
+    except OSError as exc:
+        print(f"[discovery] IPv6 UDP {state.discovery_port} unavailable: {exc}", flush=True)
+        return
+    # join ff02::1 on every interface so link-local multicast reaches this socket
+    try:
+        group = socket.inet_pton(socket.AF_INET6, "ff02::1")
+        for idx, _name in socket.if_nameindex():
+            try:
+                sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_JOIN_GROUP, group + struct.pack("@I", idx))
+            except OSError:
+                pass
+    except OSError:
+        pass
+    sock.settimeout(0.5)
+    while not stop.is_set():
+        try:
+            data, addr = sock.recvfrom(4096)
+        except socket.timeout:
+            continue
+        except OSError:
+            break
+        try:
+            info = json.loads(data.decode("utf-8", "replace"))
+        except Exception:
+            continue
+        if not isinstance(info, dict) or info.get("proto") != PROTOCOL:
+            continue
+        host = addr[0]
+        scope = int(addr[3]) if len(addr) > 3 else 0
+        if state.update_phone(info, host, family="6", scope=scope):
+            state.log(f"discovered {info.get('name') or info.get('id')} at {display_addr(host, scope)}")
     sock.close()
 
 
@@ -268,24 +420,27 @@ def start_pairing(state: RelayState, phone_id: str) -> dict:
             raise ValueError("Phone is not visible on the LAN right now - enable the PC link in the app and share the WiFi")
         if state.pairing.get("state") in ("connecting", "waiting_approval"):
             raise ValueError("A pairing request is already in progress")
+        ip, scope, family = state.effective_address(ph)
+        if not ip:
+            raise ValueError("Phone has no usable IPv4/IPv6 address yet")
         code = f"{secrets.randbelow(100):02d}"
         priv, pub = dh_keypair()
-        ip, ctl, name = ph["ip"], int(ph.get("ctl") or state.control_port), ph["name"]
-        state.pairing = {"state": "connecting", "phone_id": phone_id, "name": name, "ip": ip, "code": code}
-    threading.Thread(target=pair_worker, args=(state, phone_id, ip, ctl, name, code, priv, pub), daemon=True).start()
+        ctl, name = int(ph.get("ctl") or state.control_port), ph["name"]
+        state.pairing = {"state": "connecting", "phone_id": phone_id, "name": name, "ip": ip, "scope": scope, "code": code}
+    threading.Thread(target=pair_worker, args=(state, phone_id, ip, ctl, name, code, priv, pub, scope), daemon=True).start()
     with state.lock:
         return dict(state.pairing)
 
 
 def pair_worker(state: RelayState, phone_id: str, ip: str, ctl: int, name: str, code: str,
-                priv: int, pc_pub: str) -> None:
+                priv: int, pc_pub: str, scope: int = 0) -> None:
     def set_state(**kw) -> None:
         with state.lock:
             state.pairing = kw
 
     sock: socket.socket | None = None
     try:
-        sock = socket.create_connection((ip, ctl), timeout=5)
+        sock = tcp_connect(ip, ctl, timeout=5.0, scope=scope)
         sock.settimeout(125)
         req = {"op": "pair_begin", "proto": PROTOCOL, "client": socket.gethostname() + " Relay",
                "code": code, "pub": pc_pub}
@@ -313,7 +468,8 @@ def pair_worker(state: RelayState, phone_id: str, ip: str, ctl: int, name: str, 
             if not hmac.compare_digest(phone_proof(derived), got_proof):
                 raise RuntimeError("key confirmation failed (proof mismatch)")
             with state.lock:
-                state.paired[phone_id] = {"name": name, "key": derived, "last_ip": ip}
+                state.paired[phone_id] = {"name": name, "key": derived, "last_ip": ip, "last_scope": scope,
+                                          "last_family": "6" if ":" in ip else "4"}
                 state.selected_id = phone_id
                 state.save_store_locked()
             state.log(f"paired with {name}: shared key established ({derived[:4]}...) - relay will use it automatically")
@@ -419,16 +575,16 @@ def handle_client(state: RelayState, client: socket.socket) -> None:
         state.log(f"[relay] {peer[0]}:{peer[1]} refused - no phone selected/paired yet")
         return
     try:
-        upstream = socket.create_connection((target["ip"], target["port"]), timeout=5)
+        upstream = tcp_connect(target["ip"], target["port"], timeout=5.0, scope=int(target.get("scope") or 0))
     except OSError as exc:
         try:
-            client.sendall(http_short_error(502, f"Cannot reach phone {target['ip']}: {exc}"))
+            client.sendall(http_short_error(502, f"Cannot reach phone {display_addr(target['ip'], int(target.get('scope') or 0))}: {exc}"))
         except OSError:
             pass
         client.close()
-        state.log(f"[relay] {peer[0]}:{peer[1]} -> {target['ip']}:{target['port']} FAILED: {exc}")
+        state.log(f"[relay] {peer[0]}:{peer[1]} -> {display_addr(target['ip'], int(target.get('scope') or 0))}:{target['port']} FAILED: {exc}")
         return
-    state.log(f"[relay] {peer[0]}:{peer[1]} -> {target['name']} ({target['ip']}:{target['port']})")
+    state.log(f"[relay] {peer[0]}:{peer[1]} -> {target['name']} ({display_addr(target['ip'], int(target.get('scope') or 0))}:{target['port']})")
     t = threading.Thread(target=pump, args=(upstream, client), daemon=True)
     t.start()
     pump(client, upstream, prepare_client_bytes(client, target["key"]))
@@ -970,7 +1126,12 @@ class UnifiedRouter:
         self.timers: set[threading.Timer] = set()
         self.epoch = 0
         self.stats = {"lh_packets": 0, "phone_events": 0, "tg_clients": 0, "bh_clients": 0}
-        self._udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        if ":" in (lh_host or ""):
+            self._udp = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+            self._lh_addr = (lh_host, lh_port, 0, 0)
+        else:
+            self._udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self._lh_addr = (lh_host, lh_port)
 
     # ---- routing decision
     def route(self) -> str:
@@ -1053,7 +1214,7 @@ class UnifiedRouter:
         if self.route() == "librehaptics":
             pkt = lh_kinetic_packet(position, energy, sharpness, base_freq_hz, decay_ms, spread_radius, bus, zone, flags, h)
             try:
-                self._udp.sendto(pkt, (self.lh_host, self.lh_port))
+                self._udp.sendto(pkt, self._lh_addr)
                 self.stats["lh_packets"] += 1
             except OSError as exc:
                 self.state.log(f"[lh] UDP send to {self.lh_host}:{self.lh_port} failed: {exc}")
@@ -1088,7 +1249,7 @@ class UnifiedRouter:
             key_label = self.active_keys.pop(h, "") or label
         if self.route() == "librehaptics":
             try:
-                self._udp.sendto(lh_stop_packet(h), (self.lh_host, self.lh_port))
+                self._udp.sendto(lh_stop_packet(h), self._lh_addr)
             except OSError:
                 pass
         elif key_label:
@@ -1112,7 +1273,7 @@ class UnifiedRouter:
         if self.route() == "librehaptics":
             for h in hashes:
                 try:
-                    self._udp.sendto(lh_stop_packet(h), (self.lh_host, self.lh_port))
+                    self._udp.sendto(lh_stop_packet(h), self._lh_addr)
                 except OSError:
                     pass
         elif hashes or True:
@@ -1708,13 +1869,14 @@ function render(){
   } else {
     list.innerHTML=state.phones.map(p=>{
       const id=esc(p.id), n=esc(p.name), ip=esc(p.ip);
+      const other=(p.ip6 && p.ip6!==p.ip)?(' &middot; IPv6 '+esc(p.ip6)):((p.ip4 && p.ip4!==p.ip)?(' &middot; IPv4 '+esc(p.ip4)):'');
       const use=(p.paired && !p.selected)?'<button onclick="act(\'select\',{id:\''+id+'\'})">USE</button>':'';
       const pair=p.online?'<button class="primary" onclick="act(\'pair\',{id:\''+id+'\'})">'+(p.paired?'RE-PAIR':'PAIR')+'</button>':'';
       const forget=p.paired?'<button class="ghost" onclick="act(\'forget\',{id:\''+id+'\'})">FORGET</button>':'';
       return '<div class="phone"><div><div class="name">'+n+
         '<span class="badge '+(p.online?'on':'off')+'">'+(p.online?'ONLINE':'OFFLINE')+'</span>'+
         (p.paired?'<span class="badge paired">PAIRED</span>':'')+'</div>'+
-        '<div class="meta">'+ip+' &middot; pairing TCP '+state.control_port+' &middot; key '+(p.hasKey?'set':'none')+
+        '<div class="meta">'+ip+other+' &middot; pairing TCP '+state.control_port+' &middot; key '+(p.hasKey?'set':'none')+
         (p.selected?' &middot; ACTIVE TARGET':'')+'</div></div><div class="actions">'+use+pair+forget+'</div></div>';
     }).join('');
   }
@@ -1895,6 +2057,8 @@ def main() -> None:
                     help=f"bHaptics SDK1 WebSocket ingress port to open on 127.0.0.1 (default {BHAPTICS_PORT}, 0 off)")
     ap.add_argument("--bhaptics-legacy-port", type=int, default=BHAPTICS_LEGACY_PORT,
                     help=f"bHaptics legacy WebSocket port (default {BHAPTICS_LEGACY_PORT}, 0 off)")
+    ap.add_argument("--prefer-ipv6", action="store_true",
+                    help="when a phone is discovered over both families use its IPv6 address (default: IPv4 first, IPv6 fallback)")
     args = ap.parse_args()
 
     manual_phone = args.phone.strip() if args.phone else None
@@ -1903,7 +2067,7 @@ def main() -> None:
         print("[relay] note: fixed phone given without --key - pair it in the web UI or pass --key", flush=True)
 
     state = RelayState(args.store, args.listen_port, args.phone_port, args.ui_port,
-                       args.discovery_port, args.control_port, manual_phone, manual_key)
+                       args.discovery_port, args.control_port, manual_phone, manual_key, args.prefer_ipv6)
     if state.paired:
         state.log(f"loaded {len(state.paired)} paired phone(s) from {os.path.basename(args.store)}")
 

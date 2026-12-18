@@ -752,7 +752,15 @@ public sealed class LoomRuntimeHost : IDisposable
     }
 
     private static IPAddress ResolveIngressBindAddress(PlayerConfig cfg)
-        => IPAddress.TryParse(cfg.IngressBindAddress?.Trim(), out var ip) ? ip : IPAddress.Loopback;
+    {
+        if (!IPAddress.TryParse(cfg.IngressBindAddress?.Trim(), out var ip))
+            return IPAddress.Loopback;
+        // Phone relay LAN exposure: "0.0.0.0" / "::" means all interfaces. Bind IPv6Any with
+        // DualMode so one accepted listener serves both IPv4 and IPv6 clients.
+        if (ip.Equals(IPAddress.Any) || ip.Equals(IPAddress.IPv6Any))
+            return IPAddress.IPv6Any;
+        return ip;
+    }
 
     private void ApplyIngressServersLocked(PlayerConfig cfg, List<IDisposable> toDispose)
     {

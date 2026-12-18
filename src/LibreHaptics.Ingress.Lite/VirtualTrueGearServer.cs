@@ -66,6 +66,11 @@ public sealed class VirtualTrueGearServer : IDisposable
         {
             listener = new TcpListener(_bindAddress, _listenPort);
             listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+            if (_bindAddress.AddressFamily == AddressFamily.InterNetworkV6)
+            {
+                // Dual-stack: accepts IPv4 (as ::ffff:a.b.c.d) and IPv6 on the same socket.
+                try { listener.Server.DualMode = true; } catch { }
+            }
             listener.Start();
             _listener = listener;
             _cts = cts;
@@ -179,7 +184,7 @@ public sealed class VirtualTrueGearServer : IDisposable
                 // LAN (non-loopback) clients must present the shared access key; loopback clients
                 // (phone TEST view, local mods) are always allowed.
                 bool isLoopback = client.Client.RemoteEndPoint is IPEndPoint remoteEp
-                                  && IPAddress.IsLoopback(remoteEp.Address);
+                                  && IsLoopbackAddress(remoteEp.Address);
                 if (!IsAuthorizedRequest(headers, isLoopback))
                 {
                     RejectedUnauthorizedCount++;
@@ -644,6 +649,16 @@ public sealed class VirtualTrueGearServer : IDisposable
         }
         key = string.Empty;
         return false;
+    }
+
+    /// <summary>
+    /// Loopback check for a dual-stack listener: IPv4 loopback arrives as ::ffff:127.0.0.1 on the
+    /// IPv6 socket, so map v4-mapped addresses back before IsLoopback.
+    /// </summary>
+    private static bool IsLoopbackAddress(IPAddress address)
+    {
+        if (address.IsIPv4MappedToIPv6) address = address.MapToIPv4();
+        return IPAddress.IsLoopback(address);
     }
 
     /// <summary>

@@ -88,8 +88,19 @@ public sealed class RelayPairingServer : IDisposable
             _cts = new CancellationTokenSource();
             try
             {
-                var listener = new TcpListener(IPAddress.Any, LoomRelayProtocol.ControlPort);
-                listener.Start();
+                TcpListener listener;
+                try
+                {
+                    // Dual-stack listener: pairs with the PC relay over IPv4 or IPv6.
+                    listener = new TcpListener(IPAddress.IPv6Any, LoomRelayProtocol.ControlPort);
+                    listener.Server.DualMode = true;
+                    listener.Start();
+                }
+                catch
+                {
+                    listener = new TcpListener(IPAddress.Any, LoomRelayProtocol.ControlPort);
+                    listener.Start();
+                }
                 _listener = listener;
             }
             catch
@@ -207,7 +218,6 @@ public sealed class RelayPairingServer : IDisposable
 
                 string remoteIp = (tcp.Client.RemoteEndPoint as IPEndPoint)?.Address.ToString() ?? "?";
                 if (remoteIp.StartsWith("::ffff:", StringComparison.Ordinal)) remoteIp = remoteIp[7..];
-                if (remoteIp.Contains(':')) remoteIp = "IPv6";
 
                 var pending = new PendingPairing
                 {

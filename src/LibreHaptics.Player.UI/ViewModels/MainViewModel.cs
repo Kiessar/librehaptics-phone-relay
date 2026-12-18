@@ -63,7 +63,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty] private string _packetHistoryFilePath = string.Empty;
     [ObservableProperty] private byte[] _liveVestLevels = new byte[42];
     [ObservableProperty] private string _activeVestChannelsText = "ACTIVE: 0/40";
-    [ObservableProperty] private string _appVersionText = "v0.5.11";
+    [ObservableProperty] private string _appVersionText = "v0.5.12";
 
     // --- Debug tab diagnostics ---
     [ObservableProperty] private string _shmStatusText = "SHM: inactive";
@@ -230,7 +230,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     public TestEventsViewModel Test { get; }
     public bool IsMobilePlatform => !IsDesktopPlatform;
     public string ViewModeBadgeText => IsDeveloperView ? "DEV VIEW" : "USER VIEW";
-    public string ExposeIngressLabel => $"Accept the PC relay on this WiFi (TrueGear WS only, key required) · bind: {IngressBindAddress}";
+    public string ExposeIngressLabel => $"Accept the PC relay on this WiFi (IPv4 + IPv6 dual-stack, TrueGear WS only, key required) · bind: {IngressBindAddress}";
     public bool IsLanRelayReady => ExposeIngressOnLan && !string.IsNullOrWhiteSpace(IngressAccessKey);
     public bool IsLanRelayOff => !ExposeIngressOnLan;
     public bool IsLanRelayMissingKey => ExposeIngressOnLan && string.IsNullOrWhiteSpace(IngressAccessKey);
@@ -561,27 +561,31 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         bool lan = bind is "0.0.0.0" or "::";
         bool keySet = !string.IsNullOrWhiteSpace(IngressAccessKey);
         (string? ip, string iface) = GetLanEndpoint();
+        string? ip6 = GetLanIpv6Endpoint();
         string ipText = ip is null
             ? "no LAN IPv4 found (WiFi off?)"
             : $"{ip}{(iface.Length > 0 ? $" ({iface})" : "")}";
+        string ip6Text = ip6 is null ? string.Empty : $" · IPv6 [{ip6}]";
         if (lan && keySet)
         {
             NetworkStatusText =
-                $"LAN relay ON: {ipText} · ws :{_cfgTrueGearPort} · bind {bind} · access key required · UDP/bHaptics/OWO: loopback only";
-            UserEndpointText = $"ws://{ip ?? "<phone-ip>"}:{_cfgTrueGearPort}";
+                $"LAN relay ON: {ipText}{ip6Text} · ws :{_cfgTrueGearPort} · bind {bind} (dual-stack) · access key required · UDP/bHaptics/OWO: loopback only";
+            UserEndpointText = ip is not null
+                ? $"ws://{ip}:{_cfgTrueGearPort}"
+                : ip6 is not null ? $"ws://[{ip6}]:{_cfgTrueGearPort}" : "ws://<phone-ip>:18233";
             UserRelayHintText = $"Run on the PC: {BuildRelayCommandText(ip)}";
         }
         else if (lan)
         {
             NetworkStatusText =
-                $"LAN relay ON but NO access key: bind {bind} — every LAN client is rejected until a key exists (SETTINGS → NEW KEY) · IP: {ipText}";
+                $"LAN relay ON but NO access key: bind {bind} — every LAN client is rejected until a key exists (SETTINGS → NEW KEY) · IP: {ipText}{ip6Text}";
             UserEndpointText = "LAN on, but no access key yet";
             UserRelayHintText = "Tap CREATE KEY to generate one and restart the relay.";
         }
         else
         {
             NetworkStatusText =
-                $"PC link OFF (loopback {bind} only) — enable the LAN relay in SETTINGS or in the USER view · LAN IP: {ipText}";
+                $"PC link OFF (loopback {bind} only) — enable the LAN relay in SETTINGS or in the USER view · LAN IP: {ipText}{ip6Text}";
             UserEndpointText = "PC link is off";
             UserRelayHintText = "Enable it to accept haptics events from the PC relay on this WiFi. Protected by an access key.";
         }
@@ -650,6 +654,32 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             // network enumeration can throw on restricted Android builds; the UI just shows "no LAN IPv4"
         }
         return (null, string.Empty);
+    }
+
+    private static string? GetLanIpv6Endpoint()
+    {
+        try
+        {
+            string? linkLocal = null;
+            foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (ni.OperationalStatus != OperationalStatus.Up) continue;
+                if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+                foreach (var ua in ni.GetIPProperties().UnicastAddresses)
+                {
+                    if (ua.Address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetworkV6) continue;
+                    var a = ua.Address;
+                    if (System.Net.IPAddress.IsLoopback(a)) continue;
+                    if (a.IsIPv6LinkLocal) { linkLocal ??= a.ToString(); continue; }
+                    return a.ToString();
+                }
+            }
+            return linkLocal;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     partial void OnSelectedFilterIndexChanged(int value) => RebuildFilteredGames();
