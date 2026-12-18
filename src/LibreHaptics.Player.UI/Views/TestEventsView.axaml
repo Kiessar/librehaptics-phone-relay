@@ -32,10 +32,10 @@
   </UserControl.Styles>
 
   <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-    <Grid ColumnDefinitions="Auto,*" ColumnSpacing="14" Margin="12">
+    <Grid x:Name="LayoutGrid" ColumnDefinitions="Auto,*" ColumnSpacing="14" Margin="12">
 
       <!-- LEFT: motor picker (front 0..19 / back 100..119, 5x4 each) -->
-      <StackPanel Grid.Column="0" Spacing="6" Width="254">
+      <StackPanel x:Name="LeftPanel" Grid.Column="0" Spacing="6" Width="254">
         <TextBlock Text="DIRECT MOTOR TEST" Classes="section" />
         <TextBlock Text="Phone → engine → BLE → vest, no PC. Tap motors, then SEND SHAKE."
                    Classes="muted" FontSize="11" TextWrapping="Wrap" />
@@ -77,7 +77,7 @@
       </StackPanel>
 
       <!-- RIGHT: parameters, send buttons, raw JSON -->
-      <StackPanel Grid.Column="1" Spacing="8">
+      <StackPanel x:Name="RightPanel" Grid.Column="1" Spacing="8">
 
         <TextBlock Text="PARAMETERS" Classes="section" />
 

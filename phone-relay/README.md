@@ -243,7 +243,7 @@ Default `--route auto`: the relay scans for a running LibreHaptics desktop proce
   `.tact` key playback approximates the original ADSR scheduler (spatial hints + layer
   freq/decay + path keyframe timing, intensity passed as energy, duration → `decay_ms`).
 
-## UI on the phone (0.5.12)
+## UI on the phone (0.5.13)
 
 - Opens in USER view: colour-coded headline strip + pulsing dot while events arrive, three
   cards — EVENTS FROM PC (RECEIVING / WAITING / IDLE, count, last-event age), VEST (link +
@@ -255,6 +255,7 @@ Default `--route auto`: the relay scans for a running LibreHaptics desktop proce
   candidate numbers, client · IP and CANCEL; the headline also reads "PC wants to pair —
   pick the matching number".
 - Portrait/narrow layout: below 640 DIPs width the three state cards (EVENTS FROM PC, VEST, FROM YOUR PC) switch from 3 side-by-side columns to a vertical stack (EVENTS -> VEST -> FROM YOUR PC), and the battery footer turns vertical; re-evaluated on every SizeChanged (rotation).
+- Portrait DEV layout (0.5.13, < 640 DIPs): the top bar becomes three compact rows (brand + STOP, USER/DEV, telemetry strip wrapped); the tab strip wraps onto two rows (MODS/ATH/DEBUG/TEST then SETTINGS/HARDWARE); the 320 px hardware sidebar is hidden and its content moves to a full-width HARDWARE tab; MODS filter row wraps; DEBUG overview cards and matrix/logs stack vertically; TEST motor picker stacks above the parameters at full width; SETTINGS header stacks title / support / REVERT+SAVE. Landscape (> 640 DIPs) keeps the original sidebar + single-row tabs, and leaving portrait while HARDWARE is selected falls back to MODS. OPEN SETTINGS from the repository card now selects the phone SETTINGS tab (index 4, phone has TEST at 3).
 - Top bar: USER / DEV switch (phone only), STOP HAPTICS/RESUME, DEV telemetry strip with
   PC/VEST LEDs.
 - DEV console: original sidebar + MODS/ATH/DEBUG/TEST/SETTINGS tabs; DEBUG (phone variant)
@@ -272,14 +273,14 @@ Default `--route auto`: the relay scans for a running LibreHaptics desktop proce
 workload in `E:/dev/android-toolchain`, JDK 17, Android SDK 34; signing
 `E:/dev/librehaptics-phone/keys/phone-relay.keystore`).
 
-Built 2026-12-18: `dist/librehaptics-phone-relay-0.5.12.apk` (17.6 MB, arm64-v8a, minSdk 29,
-targetSdk 34, versionName 0.5.12 / versionCode 10, label "LibreHaptics Phone Relay", launchable
+Built 2026-12-18: `dist/librehaptics-phone-relay-0.5.13.apk` (17.6 MB, arm64-v8a, minSdk 29,
+targetSdk 34, versionName 0.5.13 / versionCode 11, label "LibreHaptics Phone Relay", launchable
 `org.librehaptics.player.android.MainActivity`, ApplicationId `org.librehaptics.player.phone`,
 0 warnings / 0 errors).
 
 ## Use
 
-1. Install `dist/librehaptics-phone-relay-0.5.12.apk` (adb install -r or copy to phone).
+1. Install `dist/librehaptics-phone-relay-0.5.13.apk` (adb install -r or copy to phone).
    Note: activity name changed (Quest -> Android) in 0.5.8 so an older home-screen shortcut
    is stale; the app updates in place because ApplicationId + signing key are unchanged.
 2. Start the app, pair the TrueGear vest (USER view CONNECT BLE, or DEV sidebar), tap
@@ -296,6 +297,13 @@ targetSdk 34, versionName 0.5.12 / versionCode 10, label "LibreHaptics Phone Rel
 
 ## Verification status
 
+- Verified (portrait DEV, 0.5.13): Android Release build 0/0; aapt2 versionName 0.5.13 /
+  versionCode 11. Offscreen Avalonia 11.3.9 render of MainView at 390x844 with phone
+  capabilities (LibreHaptics.Player.UI + DarkMinimalTheme, real MainViewModel) produced
+  screenshots of USER and all DEV tabs; inspected: top bar fits three rows, tabs wrap in
+  two rows with all six visible, sidebar replaced by HARDWARE tab, TEST picker full-width
+  above parameters, DEBUG/SETTINGS stack, no horizontal overflow or clipping. Preview
+  harness lives at scratch/uipreview (not in repo).
 - Verified (IPv6, 0.5.12): PC relay IPv6 end-to-end over `::1` (9/9 PASS): IPv6 UDP beacon
   discovered with no IPv4 on that id, address chosen ::1 / family 6, paired over IPv6
   (proof verified, same key, pairing.json last_family=6), /api/test effect proxied to the

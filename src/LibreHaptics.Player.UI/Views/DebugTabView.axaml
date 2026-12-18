@@ -12,9 +12,9 @@
     <StackPanel Spacing="10" Margin="12">
 
       <!-- Diagnostics overview -->
-      <Grid ColumnDefinitions="*,*" ColumnSpacing="10">
+      <Grid x:Name="OverviewGrid" ColumnDefinitions="*,*" ColumnSpacing="10">
         <!-- Left: IPC, engine & network -->
-        <Border Grid.Column="0" Classes="card" Padding="10">
+        <Border x:Name="OverviewLeft" Grid.Column="0" Classes="card" Padding="10">
           <StackPanel Spacing="5">
             <TextBlock Text="IPC &amp; ENGINE" Classes="section" />
             <TextBlock Text="{Binding ClockStatusText, StringFormat='Clock: {0}'}"
@@ -43,7 +43,7 @@
         </Border>
 
         <!-- Right: Safety & actions -->
-        <Border Grid.Column="1" Classes="card" Padding="10" VerticalAlignment="Top">
+        <Border x:Name="OverviewRight" Grid.Column="1" Classes="card" Padding="10" VerticalAlignment="Top">
           <StackPanel Spacing="6">
             <TextBlock Text="SAFETY &amp; CONTROLS" Classes="section" />
             <TextBlock Text="{Binding SafetySummaryText}"
@@ -92,8 +92,8 @@
       </Border>
 
       <!-- Live vest matrix + recent packet log stream -->
-      <Grid ColumnDefinitions="Auto,*" ColumnSpacing="10">
-        <Border Grid.Column="0" Classes="card" Padding="10" VerticalAlignment="Top">
+      <Grid x:Name="LogsGrid" ColumnDefinitions="Auto,*" ColumnSpacing="10">
+        <Border x:Name="MatrixPanel" Grid.Column="0" Classes="card" Padding="10" VerticalAlignment="Top">
           <StackPanel Spacing="6">
             <TextBlock Text="LIVE MATRIX" Classes="section" HorizontalAlignment="Center" />
             <controls:VestMatrixControl Width="204"
@@ -112,7 +112,7 @@
           </StackPanel>
         </Border>
 
-        <Border Grid.Column="1"
+        <Border x:Name="PacketsPanel" Grid.Column="1"
                 Background="#000000"
                 BorderBrush="{StaticResource LhBorderSubtle}"
                 BorderThickness="1"

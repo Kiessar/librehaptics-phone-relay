@@ -63,7 +63,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty] private string _packetHistoryFilePath = string.Empty;
     [ObservableProperty] private byte[] _liveVestLevels = new byte[42];
     [ObservableProperty] private string _activeVestChannelsText = "ACTIVE: 0/40";
-    [ObservableProperty] private string _appVersionText = "v0.5.12";
+    [ObservableProperty] private string _appVersionText = "v0.5.13";
 
     // --- Debug tab diagnostics ---
     [ObservableProperty] private string _shmStatusText = "SHM: inactive";
@@ -1095,7 +1095,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         _ = RefreshAvailablePacksAsync();
         IsAddDeviceOpen = false;
         SettingsFeedbackText = string.Empty;
-        SelectedWorkspaceTabIndex = 3; // SETTINGS tab
+        SelectedWorkspaceTabIndex = IsPhoneRelayBuild ? 4 : 3; // SETTINGS tab (phone has TEST at 3)
     }
 
     [RelayCommand]

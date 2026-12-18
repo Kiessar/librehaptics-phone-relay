@@ -32,12 +32,17 @@
       </Border>
 
       <!-- 2-Column Workspace: Fixed Hardware Sidebar (320px) + Browser-Tabbed Console (*) -->
-      <Grid Grid.Row="2" ColumnDefinitions="320,*" ColumnSpacing="10" IsVisible="{Binding IsDeveloperView}">
-        <views:DeviceSidebarView Grid.Column="0" />
+      <Grid x:Name="DevGrid" Grid.Row="2" ColumnDefinitions="320,*" ColumnSpacing="10" IsVisible="{Binding IsDeveloperView}">
+        <views:DeviceSidebarView x:Name="SidebarHost" Grid.Column="0" />
 
-        <Border Grid.Column="1" Classes="panel" Padding="0">
-          <TabControl Classes="lh-browser-tabs"
+        <Border x:Name="TabsPanel" Grid.Column="1" Classes="panel" Padding="0">
+          <TabControl x:Name="WorkspaceTabs" Classes="lh-browser-tabs"
                       SelectedIndex="{Binding SelectedWorkspaceTabIndex, Mode=TwoWay}">
+            <TabControl.ItemsPanel>
+              <ItemsPanelTemplate>
+                <WrapPanel Orientation="Horizontal" />
+              </ItemsPanelTemplate>
+            </TabControl.ItemsPanel>
             <TabItem Header="MODS">
               <views:ModsTabView />
             </TabItem>
@@ -52,6 +57,10 @@
             </TabItem>
             <TabItem Header="SETTINGS">
               <views:SettingsTabView />
+            </TabItem>
+            <!-- Portrait/narrow only: HARDWARE moves out of the side column into its own tab -->
+            <TabItem x:Name="HardwareTab" Header="HARDWARE" IsVisible="False">
+              <views:DeviceSidebarView />
             </TabItem>
           </TabControl>
         </Border>
