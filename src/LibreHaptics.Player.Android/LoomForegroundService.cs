@@ -457,6 +457,14 @@ public sealed class LoomForegroundService : Service
                 BroadcastStatusIfUiAttached(force: true);
                 break;
 
+            case LoomIpcContract.ActionDisconnectTrueGearBle:
+                lock (RuntimeLock)
+                {
+                    _trueGearBleBridge?.Disconnect();
+                }
+                BroadcastStatusIfUiAttached(force: true);
+                break;
+
             case LoomIpcContract.ActionTestTrueGearVibro:
                 lock (RuntimeLock)
                 {
@@ -535,12 +543,8 @@ public sealed class LoomForegroundService : Service
                 bool shouldClearStaleUnboundGame = false;
                 lock (RuntimeLock)
                 {
-                    if (_trueGearBleBridge is { IsConnected: false })
-                    {
-                        _trueGearBleBridge.TryConnectFromSystemBluetooth();
-                    }
+                    TryAutoConnectTrueGearLocked();
                     TryConnectDisconnectedBhapticsFromSystemBluetoothLocked();
-
                     string currentActive = _host?.ActiveGameId ?? "*";
                     if (!_isGameBound && _hadUiDetachedSinceGameSet &&
                         !string.Equals(currentActive, "*", StringComparison.Ordinal))
@@ -596,10 +600,7 @@ public sealed class LoomForegroundService : Service
             default:
                 lock (RuntimeLock)
                 {
-                    if (_trueGearBleBridge is { IsConnected: false })
-                    {
-                        _trueGearBleBridge.TryConnectFromSystemBluetooth();
-                    }
+                    TryAutoConnectTrueGearLocked();
                     TryConnectDisconnectedBhapticsFromSystemBluetoothLocked();
                 }
                 BroadcastStatusIfUiAttached(force: true);
@@ -784,14 +785,14 @@ public sealed class LoomForegroundService : Service
             if (_trueGearBleBridge == null)
             {
                 _trueGearBleBridge = CreateTrueGearBleBridge(cfg);
-                _trueGearBleBridge.Initialize();
+                _trueGearBleBridge.Initialize(autoConnect: cfg.TrueGearBleAutoConnect);
                 _host.RegisterBridge(_trueGearBleBridge);
             }
             else
             {
                 _trueGearBleBridge.VestIntensityPct = cfg.TrueGearVestIntensityPct;
                 _trueGearBleBridge.EmsIntensityPct = cfg.TrueGearEmsIntensityPct;
-                if (!_trueGearBleBridge.IsConnected)
+                if (cfg.TrueGearBleAutoConnect && !_trueGearBleBridge.IsConnected)
                 {
                     _trueGearBleBridge.TryConnectFromSystemBluetooth();
                 }
@@ -802,6 +803,16 @@ public sealed class LoomForegroundService : Service
             _host.UnregisterBridge(_trueGearBleBridge);
             _trueGearBleBridge.Dispose();
             _trueGearBleBridge = null;
+        }
+    }
+
+    private void TryAutoConnectTrueGearLocked()
+    {
+        var cfg = LoadConfig();
+        if (!cfg.TrueGearBleEnabled || !cfg.TrueGearBleAutoConnect) return;
+        if (_trueGearBleBridge is { IsConnected: false, IsScanning: false })
+        {
+            _trueGearBleBridge.TryConnectFromSystemBluetooth();
         }
     }
 

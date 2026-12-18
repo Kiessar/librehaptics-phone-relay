@@ -63,7 +63,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty] private string _packetHistoryFilePath = string.Empty;
     [ObservableProperty] private byte[] _liveVestLevels = new byte[42];
     [ObservableProperty] private string _activeVestChannelsText = "ACTIVE: 0/40";
-    [ObservableProperty] private string _appVersionText = "v0.5.21";
+    [ObservableProperty] private string _appVersionText = "v0.5.22";
 
     // --- Debug tab diagnostics ---
     [ObservableProperty] private string _shmStatusText = "SHM: inactive";
@@ -875,7 +875,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     private DeviceModuleViewModel CreateModuleViewModel(DeviceModuleKind kind) => kind switch
     {
-        DeviceModuleKind.TrueGearBle => new TrueGearDeviceViewModel(RemoveDeviceModule, SaveConfigAndReload, SendCommandToRuntime, SaveTrueGearIntensityLive),
+        DeviceModuleKind.TrueGearBle => new TrueGearDeviceViewModel(RemoveDeviceModule, SaveConfigAndReload, SendCommandToRuntime, SaveTrueGearIntensityLive, Capabilities.IsPhoneRelay),
         DeviceModuleKind.BhapticsBle => new BhapticsDeviceViewModel(RemoveDeviceModule, SaveConfigAndReload, SendCommandToRuntime, SaveBhapticsIntensityLive),
         DeviceModuleKind.BhapticsTactosyBle => new BhapticsTactosyDeviceViewModel(RemoveDeviceModule, SaveConfigAndReload, SendCommandToRuntime, SaveBhapticsIntensityLive),
         DeviceModuleKind.OwoUdp => new OwoDeviceViewModel(RemoveDeviceModule, SaveConfigAndReload, SendCommandToRuntime),

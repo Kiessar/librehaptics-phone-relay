@@ -27,6 +27,7 @@ public static class LoomIpcContract
     public const string ActionConnectTactosyRight = "org.librehaptics.action.CONNECT_TACTOSY_RIGHT";
     public const string ActionTestTactosyArms = "org.librehaptics.action.TEST_TACTOSY_ARMS";
     public const string ActionScanTrueGearBle = "org.librehaptics.action.SCAN_TRUEGEAR_BLE";
+    public const string ActionDisconnectTrueGearBle = "org.librehaptics.action.DISCONNECT_TRUEGEAR_BLE";
     public const string ActionUpdateTrueGearIntensity = "org.librehaptics.action.UPDATE_TRUEGEAR_INTENSITY";
     public const string ActionTestTrueGearVibro = "org.librehaptics.action.TEST_TRUEGEAR_VIBRO";
     public const string ActionTestTrueGearEms = "org.librehaptics.action.TEST_TRUEGEAR_EMS";

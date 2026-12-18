@@ -28,6 +28,12 @@ public sealed class PlayerConfig
     public int DspCombatFrequencyHz { get; set; } = 500;
 
     public bool TrueGearBleEnabled { get; set; } = true;
+    /// <summary>
+    /// Phone relay fork: when false the phone will not auto-connect/reconnect the vest on start,
+    /// config reload, UI attach or idle reconnect. Used to release the vest so the PC can bind
+    /// it over BLE directly (release button sets this false and disconnects immediately).
+    /// </summary>
+    public bool TrueGearBleAutoConnect { get; set; } = true;
     public byte TrueGearVestIntensityPct { get; set; } = 80;
     public byte TrueGearEmsIntensityPct { get; set; } = 30;
     public int VirtualTrueGearListenPort { get; set; } = VirtualTrueGearServer.DefaultPort;

@@ -75,7 +75,11 @@
                   Content="{Binding PrimaryVest.ScanButtonText, FallbackValue='CONNECT BLE'}"
                   Command="{Binding PrimaryVest.ConnectCommand}"
                   MinHeight="36" HorizontalAlignment="Stretch" />
-          <TextBlock Text="Tap to pair over Bluetooth. Not found? Use the DEV view sidebar."
+          <Button Classes="lh-btn" IsVisible="{Binding IsVestConnected}"
+                  Content="RELEASE FOR PC"
+                  Command="{Binding PrimaryVest.ReleaseForPcCommand}"
+                  MinHeight="34" HorizontalAlignment="Stretch" />
+          <TextBlock Text="{Binding PrimaryVest.ScanHintText, FallbackValue='Tap to pair over Bluetooth. Not found? Use the DEV view sidebar.'}"
                      IsVisible="{Binding !IsVestConnected}"
                      FontSize="11" Classes="muted" TextWrapping="Wrap" />
         </StackPanel>
