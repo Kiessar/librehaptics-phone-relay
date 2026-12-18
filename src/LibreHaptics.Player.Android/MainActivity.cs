@@ -364,6 +364,7 @@ public sealed class MainActivity : AvaloniaMainActivity<App>, IPlatformHost, ILo
 
     private void StartLoomServiceIntentSafe(Intent intent)
     {
+        Exception? firstError = null;
         if (OperatingSystem.IsAndroidVersionAtLeast(26))
         {
             try
@@ -371,9 +372,10 @@ public sealed class MainActivity : AvaloniaMainActivity<App>, IPlatformHost, ILo
                 StartForegroundService(intent);
                 return;
             }
-            catch
+            catch (Exception ex)
             {
-                // Fallback dla już uruchomionej usługi, gdy system blokuje nowe StartForegroundService z tła
+                firstError = ex;
+                global::Android.Util.Log.Warn("LHService", "StartForegroundService(" + intent.Action + ") failed: " + ex);
             }
         }
 
@@ -381,8 +383,17 @@ public sealed class MainActivity : AvaloniaMainActivity<App>, IPlatformHost, ILo
         {
             StartService(intent);
         }
-        catch
+        catch (Exception ex)
         {
+            global::Android.Util.Log.Error("LHService", "StartService(" + intent.Action + ") failed: " + ex);
+            try
+            {
+                string message = "Service start failed: " + (firstError ?? ex).Message;
+                RunOnUiThread(() => global::Android.Widget.Toast.MakeText(this, message, global::Android.Widget.ToastLength.Long)?.Show());
+            }
+            catch
+            {
+            }
         }
     }
 
@@ -600,7 +611,7 @@ public sealed class MainActivity : AvaloniaMainActivity<App>, IPlatformHost, ILo
         catch
         {
         }
-        return "v0.5.13";
+        return "v0.5.14";
     }
 
     private void EnsureLoomServiceStarted()

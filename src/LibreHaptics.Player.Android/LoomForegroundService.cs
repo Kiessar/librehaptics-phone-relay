@@ -1288,7 +1288,16 @@ public sealed class LoomForegroundService : Service
             return;
         }
 
-        var notification = BuildNotification(text);
+        Notification notification;
+        try
+        {
+            notification = BuildNotification(text);
+        }
+        catch (Exception ex)
+        {
+            global::Android.Util.Log.Error("LoomService", "BuildNotification failed: " + ex);
+            return;
+        }
 
         if (desiredFgType.HasValue && OperatingSystem.IsAndroidVersionAtLeast(29))
         {
@@ -1300,8 +1309,9 @@ public sealed class LoomForegroundService : Service
                 _lastForegroundText = text;
                 return;
             }
-            catch
+            catch (Exception ex)
             {
+                global::Android.Util.Log.Warn("LoomService", "StartForeground(" + desiredFgType + ") failed: " + ex);
                 if (OperatingSystem.IsAndroidVersionAtLeast(34) && desiredFgType.Value != ForegroundService.TypeSpecialUse)
                 {
                     try
@@ -1312,8 +1322,9 @@ public sealed class LoomForegroundService : Service
                         _lastForegroundText = text;
                         return;
                     }
-                    catch
+                    catch (Exception ex2)
                     {
+                        global::Android.Util.Log.Warn("LoomService", "StartForeground(specialUse) failed: " + ex2);
                     }
                 }
             }
@@ -1326,8 +1337,9 @@ public sealed class LoomForegroundService : Service
             _lastForegroundType = null;
             _lastForegroundText = text;
         }
-        catch
+        catch (Exception ex)
         {
+            global::Android.Util.Log.Error("LoomService", "StartForeground fallback failed: " + ex);
         }
     }
 

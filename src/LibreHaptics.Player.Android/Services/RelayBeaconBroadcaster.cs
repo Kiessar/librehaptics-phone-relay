@@ -67,7 +67,6 @@ public sealed class RelayBeaconBroadcaster : IDisposable
                 ["port"] = TrueGearWsPort,
                 ["ctl"] = LoomRelayProtocol.ControlPort,
                 ["hasKey"] = _hasKey,
-                ["v6"] = Ipv6Addresses(),
                 ["app"] = "LibreHaptics Phone Relay"
             });
             byte[] data = Encoding.UTF8.GetBytes(json);
@@ -82,81 +81,6 @@ public sealed class RelayBeaconBroadcaster : IDisposable
             foreach (IPEndPoint ep in DirectedBroadcasts())
             {
                 try { udp.Send(data, data.Length, ep); } catch { }
-            }
-            SendIpv6Multicast(data);
-        }
-        catch
-        {
-        }
-    }
-
-    /// <summary>Global/ULA IPv6 addresses advertised in the beacon payload (informational; the relay also sees source addresses).</summary>
-    private static List<string> Ipv6Addresses()
-    {
-        var list = new List<string>();
-        try
-        {
-            foreach (NetworkInterface nic in NetworkInterface.GetAllNetworkInterfaces())
-            {
-                if (nic.OperationalStatus != OperationalStatus.Up ||
-                    nic.NetworkInterfaceType == NetworkInterfaceType.Loopback)
-                    continue;
-                foreach (UnicastIPAddressInformation ua in nic.GetIPProperties().UnicastAddresses)
-                {
-                    if (ua.Address.AddressFamily != AddressFamily.InterNetworkV6) continue;
-                    IPAddress a = ua.Address;
-                    if (IPAddress.IsLoopback(a) || a.IsIPv6LinkLocal || a.IsIPv6Multicast) continue;
-                    string s = a.ToString();
-                    if (!list.Contains(s)) list.Add(s);
-                    if (list.Count >= 4) return list;
-                }
-            }
-        }
-        catch
-        {
-        }
-        return list;
-    }
-
-    /// <summary>
-    /// IPv6 discovery: all-nodes link-local multicast (ff02::1) on every multicast-capable
-    /// interface that has an IPv6 address. The relay joins ff02::1 on its own sockets, so IPv6-only
-    /// networks work without changing the beacon payload.
-    /// </summary>
-    private static void SendIpv6Multicast(byte[] data)
-    {
-        try
-        {
-            byte[] groupBytes = IPAddress.Parse("ff02::1").GetAddressBytes();
-            foreach (NetworkInterface nic in NetworkInterface.GetAllNetworkInterfaces())
-            {
-                if (nic.OperationalStatus != OperationalStatus.Up ||
-                    nic.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
-                    !nic.SupportsMulticast)
-                    continue;
-                IPInterfaceProperties props = nic.GetIPProperties();
-                bool hasV6 = false;
-                foreach (UnicastIPAddressInformation ua in props.UnicastAddresses)
-                {
-                    if (ua.Address.AddressFamily == AddressFamily.InterNetworkV6 && !IPAddress.IsLoopback(ua.Address))
-                    {
-                        hasV6 = true;
-                        break;
-                    }
-                }
-                if (!hasV6) continue;
-                int ifIndex;
-                try { ifIndex = props.GetIPv6Properties().Index; } catch { continue; }
-                try
-                {
-                    using var udp6 = new UdpClient(AddressFamily.InterNetworkV6);
-                    udp6.Client.SetSocketOption(SocketOptionLevel.IPv6, SocketOptionName.MulticastInterface, ifIndex);
-                    var ep = new IPEndPoint(new IPAddress(groupBytes, ifIndex), LoomRelayProtocol.DiscoveryPort);
-                    udp6.Send(data, data.Length, ep);
-                }
-                catch
-                {
-                }
             }
         }
         catch

@@ -63,7 +63,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty] private string _packetHistoryFilePath = string.Empty;
     [ObservableProperty] private byte[] _liveVestLevels = new byte[42];
     [ObservableProperty] private string _activeVestChannelsText = "ACTIVE: 0/40";
-    [ObservableProperty] private string _appVersionText = "v0.5.13";
+    [ObservableProperty] private string _appVersionText = "v0.5.14";
 
     // --- Debug tab diagnostics ---
     [ObservableProperty] private string _shmStatusText = "SHM: inactive";
@@ -474,8 +474,12 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private void StartBackgroundService()
     {
         if (_runtime == null) return;
-        _runtime.Start();
+        // One startForegroundService() call carrying UI_ATTACHED: the service's OnCreate promotes
+        // it and OnStartCommand then marks the UI attached and broadcasts status. Avoids sending
+        // two start requests back to back for the same restart.
         _runtime.SendCommand(LoomIpcContract.ActionUiAttached);
+        ServiceBadgeText = "STARTING...";
+        ServiceStatusBrush = UiPalette.StatusWarning;
         DebugFeedbackText = "Start requested — background service starting";
     }
 

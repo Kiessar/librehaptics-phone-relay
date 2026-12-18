@@ -82,11 +82,10 @@ Ports (mirrored in `src/LibreHaptics.Player.Core/LoomRelayProtocol.cs` and
 `pc-relay/truegear_relay.py` — keep both files in sync):
 
 - UDP 19877 — phone → LAN broadcast beacon (every 2 s while the PC link is on):
-  `{"proto":"lhrelay1","id":…,"name":"<device>","port":18233,"ctl":18234,"hasKey":bool,"v6":[…global/ULA IPv6…]}`.
-  Sent both as IPv4 broadcast (255.255.255.255 + directed subnet broadcasts) and as IPv6
-  all-nodes link-local multicast `ff02::1` on every IPv6-capable interface. The relay binds
-  UDP 19877 on both `0.0.0.0` and `::` (joins ff02::1 on every interface). No IP address
-  needs to be typed anywhere; IPv6 works on IPv6-only networks too.
+  `{"proto":"lhrelay1","id":…,"name":"<device>","port":18233,"ctl":18234,"hasKey":bool}`.
+  Sent as IPv4 broadcast only (255.255.255.255 + directed subnet broadcasts); no IPv6
+  multicast and no IPv6 address field in the beacon. No IP address needs to be typed
+  anywhere.
 - TCP 18234 — phone pairing channel (dual-stack listener: IPv4 + IPv6; listens only while
   the PC link is on).
 - TCP 127.0.0.1:18290 — PC web UI (loopback only, python relay; `--ui-port`).
@@ -185,9 +184,9 @@ the TCP relay and its control panel:
 - Relay: 127.0.0.1:18233 → selected/paired phone (IPv4 or IPv6, including link-local
   with scope id), injects the current key (from pairing or legacy `--key`); returns 503
   when no phone is selected/paired yet, 502 if the phone is unreachable.
-- Discovery: binds UDP 19877 on IPv4 + IPv6 and lists beacons (online = seen in the last 8 s).
-  Target choice: fresh IPv4 first, IPv6 otherwise; `--prefer-ipv6` reverses that when a phone
-  advertises both. IPv6 learned from the IPv6 beacon source or the beacon's `v6` field.
+- Discovery: binds UDP 19877 on IPv4 only and lists beacons (online = seen in the last 8 s).
+  IPv6 TCP still works for a phone given manually with `--phone <ipv6>` (or a stored paired
+  `last_ip` that is IPv6); there is no IPv6 beacon discovery.
 - Pairing: runs the DH/code handshake against TCP 18234, stores `pairing.json`
   (`selected`, `paired: {id: {name, key, last_ip, last_scope, last_family}}`) next to the script.
 - Web UI (http://127.0.0.1:18290, loopback only): phone list with PAIR / RE-PAIR / USE /
@@ -243,7 +242,7 @@ Default `--route auto`: the relay scans for a running LibreHaptics desktop proce
   `.tact` key playback approximates the original ADSR scheduler (spatial hints + layer
   freq/decay + path keyframe timing, intensity passed as energy, duration → `decay_ms`).
 
-## UI on the phone (0.5.13)
+## UI on the phone (0.5.14)
 
 - Opens in USER view: colour-coded headline strip + pulsing dot while events arrive, three
   cards — EVENTS FROM PC (RECEIVING / WAITING / IDLE, count, last-event age), VEST (link +
@@ -255,6 +254,14 @@ Default `--route auto`: the relay scans for a running LibreHaptics desktop proce
   candidate numbers, client · IP and CANCEL; the headline also reads "PC wants to pair —
   pick the matching number".
 - Portrait/narrow layout: below 640 DIPs width the three state cards (EVENTS FROM PC, VEST, FROM YOUR PC) switch from 3 side-by-side columns to a vertical stack (EVENTS -> VEST -> FROM YOUR PC), and the battery footer turns vertical; re-evaluated on every SizeChanged (rotation).
+- 0.5.14 service/beacon fixes: (1) the discovery beacon is IPv4 broadcast only again - the
+  ff02::1 multicast send, v6 JSON field and CHANGE_WIFI_MULTICAST_STATE permission are gone,
+  and the PC relay discovery listener is IPv4-only; IPv6 stays available only on the TCP
+  listeners / manual target. (2) USER START SERVICE sends ONE startForegroundService request
+  with UI_ATTACHED and immediately shows STARTING...; StartForegroundService/StartService
+  failures now Toast the exception and log under tag LHService. (3) LoomForegroundService
+  logs StartForeground / Notification failures under tag LoomService and keeps trying
+  connectedDevice -> specialUse -> plain notification fallbacks.
 - Portrait DEV layout (0.5.13, < 640 DIPs): the top bar becomes three compact rows (brand + STOP, USER/DEV, telemetry strip wrapped); the tab strip wraps onto two rows (MODS/ATH/DEBUG/TEST then SETTINGS/HARDWARE); the 320 px hardware sidebar is hidden and its content moves to a full-width HARDWARE tab; MODS filter row wraps; DEBUG overview cards and matrix/logs stack vertically; TEST motor picker stacks above the parameters at full width; SETTINGS header stacks title / support / REVERT+SAVE. Landscape (> 640 DIPs) keeps the original sidebar + single-row tabs, and leaving portrait while HARDWARE is selected falls back to MODS. OPEN SETTINGS from the repository card now selects the phone SETTINGS tab (index 4, phone has TEST at 3).
 - Top bar: USER / DEV switch (phone only), STOP HAPTICS/RESUME, DEV telemetry strip with
   PC/VEST LEDs.
@@ -273,14 +280,14 @@ Default `--route auto`: the relay scans for a running LibreHaptics desktop proce
 workload in `E:/dev/android-toolchain`, JDK 17, Android SDK 34; signing
 `E:/dev/librehaptics-phone/keys/phone-relay.keystore`).
 
-Built 2026-12-18: `dist/librehaptics-phone-relay-0.5.13.apk` (17.6 MB, arm64-v8a, minSdk 29,
-targetSdk 34, versionName 0.5.13 / versionCode 11, label "LibreHaptics Phone Relay", launchable
+Built 2026-12-18: `dist/librehaptics-phone-relay-0.5.14.apk` (17.6 MB, arm64-v8a, minSdk 29,
+targetSdk 34, versionName 0.5.14 / versionCode 12, label "LibreHaptics Phone Relay", launchable
 `org.librehaptics.player.android.MainActivity`, ApplicationId `org.librehaptics.player.phone`,
 0 warnings / 0 errors).
 
 ## Use
 
-1. Install `dist/librehaptics-phone-relay-0.5.13.apk` (adb install -r or copy to phone).
+1. Install `dist/librehaptics-phone-relay-0.5.14.apk` (adb install -r or copy to phone).
    Note: activity name changed (Quest -> Android) in 0.5.8 so an older home-screen shortcut
    is stale; the app updates in place because ApplicationId + signing key are unchanged.
 2. Start the app, pair the TrueGear vest (USER view CONNECT BLE, or DEV sidebar), tap
@@ -304,18 +311,14 @@ targetSdk 34, versionName 0.5.13 / versionCode 11, label "LibreHaptics Phone Rel
   two rows with all six visible, sidebar replaced by HARDWARE tab, TEST picker full-width
   above parameters, DEBUG/SETTINGS stack, no horizontal overflow or clipping. Preview
   harness lives at scratch/uipreview (not in repo).
-- Verified (IPv6, 0.5.12): PC relay IPv6 end-to-end over `::1` (9/9 PASS): IPv6 UDP beacon
-  discovered with no IPv4 on that id, address chosen ::1 / family 6, paired over IPv6
-  (proof verified, same key, pairing.json last_family=6), /api/test effect proxied to the
-  IPv6 phone WS with X-LH-Key, raw mod WS forwarded to the IPv6 target. Address selection
-  unit checks: IPv4 preferred when both fresh, `--prefer-ipv6` reverses, IPv4 beacon's `v6`
-  field used after IPv4 is lost, link-local source keeps scope id (fe80::1234 scope 7),
-  advertised global v6 preferred over link-local. Old IPv4 relay e2e still 12/12.
-  Real C# code on net8: `RelayPairingServer` (now IPv6Any DualMode) accepted pairing from
-  IPv4 (mapped loopback, remote 127.0.0.1) and IPv6 ::1 (remote ::1), 12/12 checks + IPv6
-  proof/key match; `VirtualTrueGearServer` bound IPv6Any with DualMode answered 101 to
-  both `127.0.0.1` (mapped loopback passes IsLoopbackAddress) and `::1` without key.
-  Android build 0/0; aapt2 versionName 0.5.12 / versionCode 10.
+- Verified (IPv6 TCP, 0.5.12; discovery reverted to IPv4 in 0.5.14): dual-stack C# listeners
+  on net8 (`RelayPairingServer` IPv6Any DualMode) accepted pairing from IPv4 (mapped
+  loopback) and IPv6 ::1 with matching proof/key (12/12 + IPv6 check); `VirtualTrueGearServer`
+  answered 101 to both `127.0.0.1` and `::1` without key. PC relay IPv6 WS target test over
+  `::1` passed 9/9 while IPv6 beacon discovery existed; the IPv6 beacon send/listen was
+  removed again on request in 0.5.14. IPv4 regressions after removal: relay e2e 12/12,
+  bHaptics 9/9, LibreHaptics route 13/13.
+- Verified (0.5.14): Android Release build 0/0; aapt2 versionName 0.5.14 / versionCode 12.
 - Verified (PC relay unified route): LH packet builder byte-identical to C#
   `LH_EventPacket.CreateKinetic` / `CreateStopByHash` on fixed inputs; FNV-1a control
   vectors match. Real LibreHaptics `LoomLiteEngine` + `UdpEventReceiver` scratch harness
@@ -367,14 +370,16 @@ targetSdk 34, versionName 0.5.13 / versionCode 11, label "LibreHaptics Phone Rel
   (dotnet.exe host) is not recognized - use `--route librehaptics`. Real-desktop end-to-end
   (actual LibreHaptics GUI + relay + game) is untested; the Loom engine harness covers the UDP
   packet path. bHaptics SDK2/TLS and registered key-timing fidelity are best-effort.
-- IPv6 on a real WiFi LAN is untested: Android ff02::1 multicast beacon send (`CHANGE_WIFI_MULTICAST_STATE`
-  added), relay multicast join on Windows/Linux, and link-local `fe80::…%scope` connects are
-  exercised only over `::1` here. Android dual-stack listeners were compiled and verified on
-  desktop net8, not on a phone. Local LibreHaptics UDP ingress, bHaptics ports and the web UI
-  remain IPv4 loopback (only `--lh-host` accepts IPv6 if upstream is changed to listen there).
-- Not verified on hardware: no phone/vest attached, BLE pairing, LAN connectivity, idle
-  auto-stop firing with screen off, UI rendering/rotation on a phone, Quest rendering of the
-  restored UI.
+- IPv6 over a real WiFi LAN is untested: dual-stack Android listeners were compiled and
+  verified on desktop net8, not on a phone; IPv6 discovery is intentionally off (beacon is
+  IPv4 broadcast only). Local LibreHaptics UDP ingress, bHaptics ports and the web UI remain
+  IPv4 loopback (only `--lh-host` accepts IPv6 if upstream is changed to listen there).
+- Not verified on hardware: no phone/vest attached while writing this, BLE pairing, LAN
+  connectivity, idle auto-stop firing with screen off, UI rendering/rotation on a phone,
+  Quest rendering of the restored UI. Phone-side START SERVICE failure is unconfirmed at
+  fault-injection level; 0.5.14 logs exceptions under LHService/LoomService and shows a
+  Toast, so `adb logcat -s LHService LoomService AndroidRuntime` after tapping START
+  SERVICE will name the cause if it still fails.
 
 ## Open points
 

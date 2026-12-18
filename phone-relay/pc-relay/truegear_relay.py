@@ -339,7 +339,6 @@ def display_addr(ip: str | None, scope: int = 0) -> str:
 
 
 def discovery_loop(state: RelayState, stop: threading.Event) -> None:
-    threading.Thread(target=discovery_loop_v6, args=(state, stop), daemon=True, name="discovery6").start()
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
@@ -348,7 +347,7 @@ def discovery_loop(state: RelayState, stop: threading.Event) -> None:
         print(f"[discovery] cannot bind UDP {state.discovery_port}: {exc} (beacon discovery off)", flush=True)
         return
     sock.settimeout(0.5)
-    print(f"[discovery] listening for beacons on UDP {state.discovery_port} (IPv4 broadcast, IPv6 ff02::1)", flush=True)
+    print(f"[discovery] listening for beacons on UDP {state.discovery_port} (IPv4 broadcast only)", flush=True)
     while not stop.is_set():
         try:
             data, addr = sock.recvfrom(4096)
@@ -366,52 +365,6 @@ def discovery_loop(state: RelayState, stop: threading.Event) -> None:
             state.log(f"discovered {info.get('name') or info.get('id')} at {addr[0]}")
     sock.close()
 
-
-def discovery_loop_v6(state: RelayState, stop: threading.Event) -> None:
-    """IPv6 discovery: beacons sent to the all-nodes link-local multicast group ff02::1."""
-    try:
-        sock = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
-        except OSError:
-            pass
-        sock.bind(("::", state.discovery_port))
-    except OSError as exc:
-        print(f"[discovery] IPv6 UDP {state.discovery_port} unavailable: {exc}", flush=True)
-        return
-    # join ff02::1 on every interface so link-local multicast reaches this socket
-    try:
-        group = socket.inet_pton(socket.AF_INET6, "ff02::1")
-        for idx, _name in socket.if_nameindex():
-            try:
-                sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_JOIN_GROUP, group + struct.pack("@I", idx))
-            except OSError:
-                pass
-    except OSError:
-        pass
-    sock.settimeout(0.5)
-    while not stop.is_set():
-        try:
-            data, addr = sock.recvfrom(4096)
-        except socket.timeout:
-            continue
-        except OSError:
-            break
-        try:
-            info = json.loads(data.decode("utf-8", "replace"))
-        except Exception:
-            continue
-        if not isinstance(info, dict) or info.get("proto") != PROTOCOL:
-            continue
-        host = addr[0]
-        scope = int(addr[3]) if len(addr) > 3 else 0
-        if state.update_phone(info, host, family="6", scope=scope):
-            state.log(f"discovered {info.get('name') or info.get('id')} at {display_addr(host, scope)}")
-    sock.close()
-
-
-# ----------------------------------------------------------------------------- pairing
 
 def start_pairing(state: RelayState, phone_id: str) -> dict:
     with state.lock:
