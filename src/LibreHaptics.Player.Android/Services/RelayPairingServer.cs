@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using LibreHaptics.Player.Core;
@@ -25,6 +26,7 @@ public sealed class RelayPairingServer : IDisposable
     private sealed class PendingPairing
     {
         public string Code = string.Empty;
+        public string[] Options = Array.Empty<string>();
         public string Client = string.Empty;
         public string RemoteIp = string.Empty;
         public string PcPublicHex = string.Empty;
@@ -39,22 +41,43 @@ public sealed class RelayPairingServer : IDisposable
         _onPromptChanged = onPromptChanged;
     }
 
-    public bool TryGetPrompt(out string code, out string client, out string remoteIp)
+    /// <summary>
+    /// The three numbers the phone UI shows: the real code plus two decoys, shuffled. The true
+    /// code is deliberately not exposed to the UI (the user must match it against the PC screen).
+    /// </summary>
+    public bool TryGetPrompt(out string[] options, out string client, out string remoteIp)
     {
         lock (_lock)
         {
             if (_pending != null)
             {
-                code = _pending.Code;
+                options = (string[])_pending.Options.Clone();
                 client = _pending.Client;
                 remoteIp = _pending.RemoteIp;
                 return true;
             }
         }
-        code = string.Empty;
+        options = Array.Empty<string>();
         client = string.Empty;
         remoteIp = string.Empty;
         return false;
+    }
+
+    /// <summary>Builds 3 distinct 2-digit options (the real code + 2 decoys), shuffled.</summary>
+    private static string[] BuildOptions(string code)
+    {
+        var opts = new List<string> { code };
+        while (opts.Count < 3)
+        {
+            string decoy = RandomNumberGenerator.GetInt32(100).ToString("00");
+            if (!opts.Contains(decoy)) opts.Add(decoy);
+        }
+        for (int i = opts.Count - 1; i > 0; i--)
+        {
+            int j = RandomNumberGenerator.GetInt32(i + 1);
+            (opts[i], opts[j]) = (opts[j], opts[i]);
+        }
+        return opts.ToArray();
     }
 
     public void Start()
@@ -106,6 +129,19 @@ public sealed class RelayPairingServer : IDisposable
         PendingPairing? p;
         lock (_lock) p = _pending;
         p?.Decision.TrySetResult(accept);
+    }
+
+    /// <summary>
+    /// Number picked by the user from the three options: pairing only succeeds when it matches
+    /// the PC-chosen code; any other option counts as a decline.
+    /// </summary>
+    public void ResolveChoice(string? choice)
+    {
+        PendingPairing? p;
+        lock (_lock) p = _pending;
+        if (p == null) return;
+        string picked = (choice ?? string.Empty).Trim();
+        p.Decision.TrySetResult(string.Equals(picked, p.Code, StringComparison.Ordinal));
     }
 
     public void Stop()
@@ -176,6 +212,7 @@ public sealed class RelayPairingServer : IDisposable
                 var pending = new PendingPairing
                 {
                     Code = code,
+                    Options = BuildOptions(code),
                     Client = client.Length == 0 ? "PC Relay" : client,
                     RemoteIp = remoteIp,
                     PcPublicHex = pcPub
@@ -211,7 +248,8 @@ public sealed class RelayPairingServer : IDisposable
                 if (decision == true)
                 {
                     var (privHex, phonePub) = LoomRelayProtocol.CreateKeyPair();
-                    string shared = LoomRelayProtocol.ComputeSharedHex(privHex, pcPub);
+                    phonePub = LoomRelayProtocol.NormalizePubHex(phonePub);
+                    string shared = LoomRelayProtocol.ComputeSharedHex(privHex, LoomRelayProtocol.NormalizePubHex(pcPub));
                     string key = LoomRelayProtocol.DeriveKeyHex(shared, code, pcPub, phonePub);
                     string proof = LoomRelayProtocol.ComputePhoneProof(key);
                     SendLine(stream, JsonResult("accept", phonePub, proof));

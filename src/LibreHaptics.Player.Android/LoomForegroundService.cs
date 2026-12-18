@@ -292,7 +292,8 @@ public sealed class LoomForegroundService : Service
                 break;
 
             case LoomIpcContract.ActionPairingAccept:
-                _pairingServer?.ResolvePending(true);
+                // The UI reuses the gameId extra to carry the number picked from the three options.
+                _pairingServer?.ResolveChoice(intent?.GetStringExtra(LoomIpcContract.ExtraGameId));
                 break;
 
             case LoomIpcContract.ActionPairingReject:
@@ -1223,10 +1224,10 @@ public sealed class LoomForegroundService : Service
                 out bool isLiveActive);
 
             RelayPairingServer? pairingServer = _pairingServer;
-            if (pairingServer != null && pairingServer.TryGetPrompt(out string pairingCode, out string pairingClient, out string pairingRemote))
+            if (pairingServer != null && pairingServer.TryGetPrompt(out string[] pairingOptions, out string pairingClient, out string pairingRemote))
             {
                 dto.PairingPending = true;
-                dto.PairingCode = pairingCode;
+                dto.PairingOptions = new List<string>(pairingOptions);
                 dto.PairingClient = pairingClient;
                 dto.PairingRemote = pairingRemote;
             }

@@ -63,7 +63,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty] private string _packetHistoryFilePath = string.Empty;
     [ObservableProperty] private byte[] _liveVestLevels = new byte[42];
     [ObservableProperty] private string _activeVestChannelsText = "ACTIVE: 0/40";
-    [ObservableProperty] private string _appVersionText = "v0.5.10";
+    [ObservableProperty] private string _appVersionText = "v0.5.11";
 
     // --- Debug tab diagnostics ---
     [ObservableProperty] private string _shmStatusText = "SHM: inactive";
@@ -120,7 +120,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty] private string _idleStopMinutesText = "10";
     [ObservableProperty] private string _idleStopLabel = "Idle auto-stop: stop the background service after 10 min with no haptics input while the app is in the background. 0 = off.";
     [ObservableProperty] private bool _isPairingPending;
-    [ObservableProperty] private string _pairingCodeText = string.Empty;
+    [ObservableProperty] private string _pairingOption1 = string.Empty;
+    [ObservableProperty] private string _pairingOption2 = string.Empty;
+    [ObservableProperty] private string _pairingOption3 = string.Empty;
     [ObservableProperty] private string _pairingClientText = string.Empty;
     private string? _lastDtoAccessKey;
 
@@ -452,11 +454,12 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         DebugFeedbackText = "Stop requested — background service stops now";
     }
 
-    /// <summary>Phone UI: accept the PC pairing request (derives + stores the shared access key on both sides).</summary>
+    /// <summary>Phone UI: one of the three pairing numbers was tapped; only the one matching the PC pairs.</summary>
     [RelayCommand]
-    private void AcceptPairing()
+    private void ChoosePairingOption(string? choice)
     {
-        _runtime?.SendCommand(LoomIpcContract.ActionPairingAccept);
+        if (string.IsNullOrWhiteSpace(choice)) return;
+        _runtime?.SendCommand(LoomIpcContract.ActionPairingAccept, gameId: choice.Trim());
     }
 
     /// <summary>Phone UI: decline the PC pairing request.</summary>
@@ -537,7 +540,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             : !_serviceOnline
                 ? ("Engine offline", "The haptics engine is not running — open DEV view or check SETTINGS.", UiPalette.StatusDisconnected)
                 : IsPairingPending
-                    ? ($"PC wants to pair — code {PairingCodeText}", "Compare this number with the PC app, then tap ACCEPT in FROM YOUR PC.", UiPalette.StatusWarning)
+                    ? ("PC wants to pair — pick the matching number", "Tap the number in FROM YOUR PC that matches the code shown in the PC app. A wrong pick cancels.", UiPalette.StatusWarning)
                     : IsReceivingEvents && IsVestConnected
                     ? ("Live — haptics are going to the vest", "Events are arriving from the PC and the vest is connected.", UiPalette.StatusConnected)
                     : IsReceivingEvents
@@ -609,7 +612,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         sb.AppendLine($"LibreHaptics Phone Relay {AppVersionText} · {PlatformBadgeText} · {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
         sb.AppendLine($"Service: {ServiceBadgeText} · Kill switch: {(KillSwitchActive ? "ENGAGED" : "off")}");
         sb.AppendLine($"Idle auto-stop: {(ParsedIdleStopMinutes < 0 ? "invalid input" : ParsedIdleStopMinutes == 0 ? "OFF" : ParsedIdleStopMinutes + " min")} (background service; phone build)");
-        sb.AppendLine($"LAN pairing: {(IsPairingPending ? $"PENDING code {PairingCodeText} ({PairingClientText})" : "idle")}");
+        sb.AppendLine($"LAN pairing: {(IsPairingPending ? $"PENDING options {PairingOption1} {PairingOption2} {PairingOption3} ({PairingClientText})" : "idle")}");
         sb.AppendLine($"Clock: {ClockStatusText} · Voices: {ActiveVoices}");
         sb.AppendLine(UdpStatusText);
         sb.AppendLine(BleDiagnosticsText);
@@ -870,7 +873,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             IsPairingPending = dto.PairingPending;
             UpdateUserHeadline();
         }
-        PairingCodeText = dto.PairingPending ? dto.PairingCode : string.Empty;
+        List<string> pairingOptions = dto.PairingPending ? (dto.PairingOptions ?? new List<string>()) : new List<string>();
+        PairingOption1 = pairingOptions.Count > 0 ? pairingOptions[0] : string.Empty;
+        PairingOption2 = pairingOptions.Count > 1 ? pairingOptions[1] : string.Empty;
+        PairingOption3 = pairingOptions.Count > 2 ? pairingOptions[2] : string.Empty;
         PairingClientText = dto.PairingPending
             ? (string.IsNullOrWhiteSpace(dto.PairingRemote) ? dto.PairingClient : $"{dto.PairingClient} · {dto.PairingRemote}")
             : string.Empty;

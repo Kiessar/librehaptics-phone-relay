@@ -121,9 +121,9 @@ public sealed class LoomServiceStatusDto
     public string TrackedGameProcessName { get; set; } = string.Empty;
     public string GlobalHotkeyStatus { get; set; } = string.Empty;
 
-    // Phone relay: LAN pairing prompt (PC wants to pair -> show code on the phone UI)
+    // Phone relay: LAN pairing prompt (PC wants to pair -> phone shows 3 numbers, one matches the PC)
     public bool PairingPending { get; set; }
-    public string PairingCode { get; set; } = string.Empty;
+    public List<string> PairingOptions { get; set; } = new();
     public string PairingClient { get; set; } = string.Empty;
     public string PairingRemote { get; set; } = string.Empty;
 

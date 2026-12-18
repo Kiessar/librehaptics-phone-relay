@@ -98,10 +98,12 @@ Flow:
 3. Click PAIR. The relay picks a random 2-digit verification code (00–99) and a fresh
    Diffie–Hellman key pair (RFC 3526 group 14, g=2) and sends
    `{"op":"pair_begin","code":"42","pub":<hex>,"client":<hostname> Relay}` over TCP 18234.
-   The phone's USER view overlays "PC WANTS TO PAIR", the code in large type and the
-   client/IP and offers ACCEPT / DECLINE. The PC web UI shows the same code.
-   Compare the two numbers — if they match, tap ACCEPT on the phone.
-4. On ACCEPT the phone generates its own DH pair, derives
+   The phone's USER view overlays "PC WANTS TO PAIR" with three tappable 2-digit numbers
+   (the real code + two random decoys, shuffled, so the UI never highlights the right
+   one), the client/IP and CANCEL. The PC web UI shows the single real code. Tap the
+   number that matches the PC screen: only that one pairs; either wrong number (or
+   CANCEL) declines.
+4. When the matching number is tapped the phone generates its own DH pair, derives
    `key = hex(SHA-256("lhrelay1-key|" || shared_g_ab(256B BE) || "|" || code || "|" || pcPubHex || "|" || phonePubHex)[0..15])`
    and answers `{"op":"pair_result","status":"accept","pub":<phone hex>,"proof":HMAC-SHA256(key,"lhrelay1-phone-accept")}`.
    The PC recomputes the key from its private exponent and verifies the proof. The shared
@@ -111,13 +113,15 @@ Flow:
    manual key copying.
 5. Re-PAIR rotates the key (new DH exchange, phone overwrites its key).
    FORGET removes the entry on the PC (the phone keeps its key until TURN OFF PC LINK /
-   NEW KEY); DECLINE or a 90 s timeout answers reject/timeout.
+   NEW KEY); a wrong number, CANCEL or a 90 s timeout answers reject/timeout.
 6. Manual mode still works: `python truegear_relay.py <phone-ip> --key <key>` (or the key
    shown in the phone's USER view) bypasses pairing entirely.
 
 Pairing security: the control listener and beacon are exposed on the LAN only while the PC
 link is enabled. `pair_begin` itself is unauthenticated (it must be, before a key exists),
-so the phone shows code + client + IP and only a local ACCEPT completes the exchange;
+so the phone shows three candidate numbers + client + IP and only tapping the one
+matching the PC completes the exchange (32-bit-ish human check: guessing right is 1/3,
+and an attacker's request shows their own code/IP on the phone);
 only one request can be pending at a time and it expires after 90 s. The code is chosen by
 the PC and verified by eye, so an attacker who races a `pair_begin` will show their own
 code/IP on the phone — never accept a request you did not just start. Everything is still
@@ -189,16 +193,17 @@ the TCP relay and its control panel:
 - Flags: `--ui-port`, `--no-ui`, `--discovery-port`, `--control-port`, `--store`,
   `--listen-port`, `--phone-port`, legacy `[phone] [--key]` and `--udp`.
 
-## UI on the phone (0.5.10)
+## UI on the phone (0.5.11)
 
 - Opens in USER view: colour-coded headline strip + pulsing dot while events arrive, three
   cards — EVENTS FROM PC (RECEIVING / WAITING / IDLE, count, last-event age), VEST (link +
   battery, CONNECT BLE while unpaired), FROM YOUR PC (ENABLE PC LINK -> ws://ip:18233,
   ACCESS KEY, relay command, COPY COMMAND, TURN OFF PC LINK; missing-key state offers
   CREATE ACCESS KEY) — plus battery footer ("Auto-sleep: N min idle" + STOP/START SERVICE).
-  When a PC asks to pair, an amber overlay covers the FROM YOUR PC card: "PC WANTS TO PAIR",
-  the 2-digit code in 44 px mono, client · IP, ACCEPT / DECLINE; the headline also reads
-  "PC wants to pair — code NN".
+  When a PC asks to pair, an amber overlay covers the FROM YOUR PC card: "PC WANTS TO
+  PAIR", "Which number does the PC app show?", three large mono buttons with the 3
+  candidate numbers, client · IP and CANCEL; the headline also reads "PC wants to pair —
+  pick the matching number".
 - Portrait/narrow layout: below 640 DIPs width the three state cards (EVENTS FROM PC, VEST, FROM YOUR PC) switch from 3 side-by-side columns to a vertical stack (EVENTS -> VEST -> FROM YOUR PC), and the battery footer turns vertical; re-evaluated on every SizeChanged (rotation).
 - Top bar: USER / DEV switch (phone only), STOP HAPTICS/RESUME, DEV telemetry strip with
   PC/VEST LEDs.
@@ -217,22 +222,22 @@ the TCP relay and its control panel:
 workload in `E:/dev/android-toolchain`, JDK 17, Android SDK 34; signing
 `E:/dev/librehaptics-phone/keys/phone-relay.keystore`).
 
-Built 2026-12-18: `dist/librehaptics-phone-relay-0.5.10.apk` (17.6 MB, arm64-v8a, minSdk 29,
-targetSdk 34, versionName 0.5.10 / versionCode 8, label "LibreHaptics Phone Relay", launchable
+Built 2026-12-18: `dist/librehaptics-phone-relay-0.5.11.apk` (17.6 MB, arm64-v8a, minSdk 29,
+targetSdk 34, versionName 0.5.11 / versionCode 9, label "LibreHaptics Phone Relay", launchable
 `org.librehaptics.player.android.MainActivity`, ApplicationId `org.librehaptics.player.phone`,
 0 warnings / 0 errors).
 
 ## Use
 
-1. Install `dist/librehaptics-phone-relay-0.5.10.apk` (adb install -r or copy to phone).
+1. Install `dist/librehaptics-phone-relay-0.5.11.apk` (adb install -r or copy to phone).
    Note: activity name changed (Quest -> Android) in 0.5.8 so an older home-screen shortcut
    is stale; the app updates in place because ApplicationId + signing key are unchanged.
 2. Start the app, pair the TrueGear vest (USER view CONNECT BLE, or DEV sidebar), tap
    ENABLE PC LINK in FROM YOUR PC (or tick the SETTINGS box and SAVE & APPLY).
 3. On the PC run `python truegear_relay.py` (close TrueGear Player first; it holds 18233)
-   and open http://127.0.0.1:18290. The phone appears from its beacon — click PAIR, check
-   that the 2-digit code shown on the phone matches the PC, tap ACCEPT. Both sides now hold
-   the exchanged key; the relay uses it automatically.
+   and open http://127.0.0.1:18290. The phone appears from its beacon — click PAIR and tap
+   on the phone the one number out of three that matches the code the web UI shows. Both
+   sides now hold the exchanged key; the relay uses it automatically.
 4. Optional: click FRONT PULSE / BACK PULSE / ALL SHAKE / CENTER THUMP in the web UI to
    confirm the vest responds through the relay (STOP ALL cancels). Legacy manual mode:
    `python truegear_relay.py <phone-ip> --key <key>` still works.
@@ -241,6 +246,21 @@ targetSdk 34, versionName 0.5.10 / versionCode 8, label "LibreHaptics Phone Rela
 
 ## Verification status
 
+- Verified (0.5.11): Android Release build 0/0; aapt2 versionName 0.5.11 / versionCode 9.
+  Pairing fix + 3-option picker: 800 generated keys all yield exactly 512-char public
+  hex (27 with a legitimate zero top nibble); C#<->Python fixed-vector interop still
+  byte-identical after adding pub normalization; real C# RelayPairingServer on net8:
+  12/12 PASS (ack pending, 3 distinct 2-digit options including the PC code, prompt
+  does not reveal which one is right, client+remote shown, correct pick -> accept, phone
+  pub canonical 512, proof verifies, same key stored, wrong pick -> reject with no key,
+  CANCEL -> reject with no key); PC relay e2e vs mock phone still 12/12 PASS.
+  Root cause of "phone public value malformed": BigInteger.ToString("x") is
+  two's-complement and prepends a '0' nibble when the top bit is set, so the phone's
+  public hex was 513 chars for ~half of all keys; ToFixedHex returned it unchanged
+  (>= 512) and the PC rejected it. Fixed by trimming to the last 512 nibbles and by
+  canonical 512-hex normalization (NormalizePubHex / normalize_pub_hex) applied to
+  both public values before key derivation on both sides. Old 0.5.9/0.5.10 APKs still
+  have the bug - install 0.5.11 or later.
 - Verified (0.5.10): Android Release build 0/0 after the responsive USER-view layout (see below); aapt2 shows versionName 0.5.10 / versionCode 8.
 - Verified (0.5.9): C#<->Python DH/key-derivation interop on a fixed vector (public value,
   derived key and phone proof byte-identical); the real C# `RelayPairingServer` compiled

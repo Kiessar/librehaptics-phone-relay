@@ -126,23 +126,30 @@
           </StackPanel>
         </StackPanel>
 
-          <!-- Overlay: PC relay wants to pair -> show the 2-digit verification code -->
+          <!-- Overlay: PC relay wants to pair -> show 3 numbers, only the one matching the PC pairs -->
           <Border IsVisible="{Binding IsPairingPending}" Background="#2A1608"
                   BorderBrush="#F59E0B" BorderThickness="1" CornerRadius="4" Padding="10,8">
-            <StackPanel Spacing="2" HorizontalAlignment="Center">
+            <StackPanel Spacing="4" HorizontalAlignment="Center">
               <TextBlock Text="PC WANTS TO PAIR" Classes="section" Foreground="#F59E0B" HorizontalAlignment="Center" />
-              <TextBlock Text="{Binding PairingCodeText}" FontSize="44" FontWeight="Bold" FontFamily="monospace"
-                         Foreground="#F59E0B" HorizontalAlignment="Center" />
-              <TextBlock Text="Accept only if this number matches the PC app" FontSize="10" FontFamily="monospace"
+              <TextBlock Text="Which number does the PC app show?" FontSize="11" FontFamily="monospace"
+                         Foreground="{StaticResource LhTextSecondary}" HorizontalAlignment="Center" TextWrapping="Wrap" />
+              <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Center" Margin="0,4,0,2">
+                <Button Classes="lh-btn" Content="{Binding PairingOption1}" FontSize="24" FontWeight="Bold"
+                        FontFamily="monospace" MinWidth="78" MinHeight="52"
+                        Command="{Binding ChoosePairingOptionCommand}" CommandParameter="{Binding PairingOption1}" />
+                <Button Classes="lh-btn" Content="{Binding PairingOption2}" FontSize="24" FontWeight="Bold"
+                        FontFamily="monospace" MinWidth="78" MinHeight="52"
+                        Command="{Binding ChoosePairingOptionCommand}" CommandParameter="{Binding PairingOption2}" />
+                <Button Classes="lh-btn" Content="{Binding PairingOption3}" FontSize="24" FontWeight="Bold"
+                        FontFamily="monospace" MinWidth="78" MinHeight="52"
+                        Command="{Binding ChoosePairingOptionCommand}" CommandParameter="{Binding PairingOption3}" />
+              </StackPanel>
+              <TextBlock Text="Only the matching number pairs; a wrong pick cancels." FontSize="10" FontFamily="monospace"
                          Foreground="{StaticResource LhTextSecondary}" HorizontalAlignment="Center" TextWrapping="Wrap" />
               <TextBlock Text="{Binding PairingClientText}" FontSize="10" FontFamily="monospace"
                          Foreground="{StaticResource LhTextMuted}" HorizontalAlignment="Center" TextWrapping="Wrap" />
-              <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Center" Margin="0,6,0,0">
-                <Button Classes="lh-btn-primary" Content="ACCEPT" MinHeight="34" MinWidth="90"
-                        Command="{Binding AcceptPairingCommand}" />
-                <Button Classes="lh-btn" Content="DECLINE" MinHeight="34" MinWidth="90"
-                        Command="{Binding DeclinePairingCommand}" />
-              </StackPanel>
+              <Button Classes="lh-btn" Content="CANCEL" MinHeight="30" HorizontalAlignment="Center" Margin="0,4,0,0"
+                      Command="{Binding DeclinePairingCommand}" />
             </StackPanel>
           </Border>
         </Panel>

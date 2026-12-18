@@ -70,8 +70,8 @@ public static class LoomRelayProtocol
     public static string DeriveKeyHex(string sharedHex, string code, string pcPubHex, string phonePubHex)
     {
         byte[] sharedBytes = HexToFixedBytes(sharedHex, 256);
-        byte[] pc = Encoding.ASCII.GetBytes(pcPubHex.ToLowerInvariant());
-        byte[] ph = Encoding.ASCII.GetBytes(phonePubHex.ToLowerInvariant());
+        byte[] pc = Encoding.ASCII.GetBytes(NormalizePubHex(pcPubHex));
+        byte[] ph = Encoding.ASCII.GetBytes(NormalizePubHex(phonePubHex));
         using var ms = new MemoryStream(128 + sharedBytes.Length + pc.Length + ph.Length);
         byte[] prefix = Encoding.ASCII.GetBytes(KeyLabelPrefix);
         ms.Write(prefix);
@@ -96,8 +96,21 @@ public static class LoomRelayProtocol
 
     public static string ToFixedHex(BigInteger value)
     {
+        // BigInteger.ToString("x") is two's-complement and prepends a '0' nibble when the top
+        // bit is set (513 chars for half of all 2048-bit values), so trim any excess first.
         string hex = value.ToString("x");
-        return hex.Length >= PubHexLength ? hex : hex.PadLeft(PubHexLength, '0');
+        if (hex.Length > PubHexLength) hex = hex[^PubHexLength..];
+        return hex.PadLeft(PubHexLength, '0');
+    }
+
+    /// <summary>Canonical 512-char lowercase hex for a public value (tolerates unpadded / 513-char forms).</summary>
+    public static string NormalizePubHex(string? hex)
+    {
+        string h = (hex ?? string.Empty).Trim().ToLowerInvariant();
+        int i = 0;
+        while (i < h.Length - 1 && h[i] == '0') i++;
+        h = h[i..];
+        return h.Length > PubHexLength ? h[^PubHexLength..] : h.PadLeft(PubHexLength, '0');
     }
 
     private static byte[] HexToFixedBytes(string hex, int byteLength)

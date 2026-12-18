@@ -68,22 +68,36 @@ def dh_keypair() -> tuple[int, str]:
     return priv, format(pow(GEN, priv, PRIME_P), "0512x")
 
 
+def normalize_pub_hex(value: str | None) -> str | None:
+    """Canonical 512-char lowercase hex public value, or None when it is not hex."""
+    h = (value or "").strip().lower()
+    if not h or len(h) > 1024 or not all(c in "0123456789abcdef" for c in h):
+        return None
+    h = h.lstrip("0") or "0"
+    if len(h) > 512:
+        return None
+    return h.rjust(512, "0")
+
+
 def dh_shared_hex(priv: int, peer_hex: str) -> str:
-    return format(pow(int(peer_hex, 16), priv, PRIME_P), "0512x")
+    peer = normalize_pub_hex(peer_hex) or peer_hex
+    return format(pow(int(peer, 16), priv, PRIME_P), "0512x")
 
 
 def derive_key_hex(shared_hex: str, code: str, pc_pub_hex: str, phone_pub_hex: str) -> str:
     """16-byte access key (32 hex) from the shared secret, code and both public values."""
     shared = bytes.fromhex(shared_hex.lower().rjust(512, "0"))
+    pc = (normalize_pub_hex(pc_pub_hex) or pc_pub_hex.lower()).encode("ascii")
+    ph = (normalize_pub_hex(phone_pub_hex) or phone_pub_hex.lower()).encode("ascii")
     msg = (
         b"lhrelay1-key|"
         + shared
         + b"|"
         + code.encode("ascii")
         + b"|"
-        + pc_pub_hex.lower().encode("ascii")
+        + pc
         + b"|"
-        + phone_pub_hex.lower().encode("ascii")
+        + ph
     )
     return hashlib.sha256(msg).digest()[:16].hex()
 
@@ -285,9 +299,10 @@ def pair_worker(state: RelayState, phone_id: str, ip: str, ctl: int, name: str, 
             msg = json.loads(line.decode("utf-8", "replace"))
         status = str(msg.get("status") or "")
         if msg.get("op") == "pair_result" and status == "accept":
-            phone_pub = str(msg.get("pub") or "").lower()
-            if len(phone_pub) != 512:
-                raise RuntimeError("phone public value malformed")
+            raw_pub = str(msg.get("pub") or "")
+            phone_pub = normalize_pub_hex(raw_pub)
+            if phone_pub is None:
+                raise RuntimeError(f"phone public value malformed (received {len(raw_pub)} chars)")
             derived = derive_key_hex(dh_shared_hex(priv, phone_pub), code, pc_pub, phone_pub)
             got_proof = str(msg.get("proof") or "").lower()
             if not hmac.compare_digest(phone_proof(derived), got_proof):
