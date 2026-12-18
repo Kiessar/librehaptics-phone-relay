@@ -242,7 +242,7 @@ Default `--route auto`: the relay scans for a running LibreHaptics desktop proce
   `.tact` key playback approximates the original ADSR scheduler (spatial hints + layer
   freq/decay + path keyframe timing, intensity passed as energy, duration → `decay_ms`).
 
-## UI on the phone (0.5.14)
+## UI on the phone (0.5.15)
 
 - Opens in USER view: colour-coded headline strip + pulsing dot while events arrive, three
   cards — EVENTS FROM PC (RECEIVING / WAITING / IDLE, count, last-event age), VEST (link +
@@ -254,6 +254,11 @@ Default `--route auto`: the relay scans for a running LibreHaptics desktop proce
   candidate numbers, client · IP and CANCEL; the headline also reads "PC wants to pair —
   pick the matching number".
 - Portrait/narrow layout: below 640 DIPs width the three state cards (EVENTS FROM PC, VEST, FROM YOUR PC) switch from 3 side-by-side columns to a vertical stack (EVENTS -> VEST -> FROM YOUR PC), and the battery footer turns vertical; re-evaluated on every SizeChanged (rotation).
+- 0.5.15 status fixes: the service only broadcast a status when the snapshot CHANGED, so the
+  UI's 2.5 s watchdog declared it OFFLINE 1-2 s after START SERVICE even while the service
+  and BLE vest were healthy. Status snapshots are now re-sent at least once per second
+  (heartbeat) even when unchanged. The persistent notification is also updated from
+  "Initializing Loom.Lite..." to "Loom.Lite active (Hz)" after initialization.
 - 0.5.14 service/beacon fixes: (1) the discovery beacon is IPv4 broadcast only again - the
   ff02::1 multicast send, v6 JSON field and CHANGE_WIFI_MULTICAST_STATE permission are gone,
   and the PC relay discovery listener is IPv4-only; IPv6 stays available only on the TCP
@@ -280,14 +285,14 @@ Default `--route auto`: the relay scans for a running LibreHaptics desktop proce
 workload in `E:/dev/android-toolchain`, JDK 17, Android SDK 34; signing
 `E:/dev/librehaptics-phone/keys/phone-relay.keystore`).
 
-Built 2026-12-18: `dist/librehaptics-phone-relay-0.5.14.apk` (17.6 MB, arm64-v8a, minSdk 29,
-targetSdk 34, versionName 0.5.14 / versionCode 12, label "LibreHaptics Phone Relay", launchable
+Built 2026-12-18: `dist/librehaptics-phone-relay-0.5.15.apk` (17.6 MB, arm64-v8a, minSdk 29,
+targetSdk 34, versionName 0.5.15 / versionCode 13, label "LibreHaptics Phone Relay", launchable
 `org.librehaptics.player.android.MainActivity`, ApplicationId `org.librehaptics.player.phone`,
 0 warnings / 0 errors).
 
 ## Use
 
-1. Install `dist/librehaptics-phone-relay-0.5.14.apk` (adb install -r or copy to phone).
+1. Install `dist/librehaptics-phone-relay-0.5.15.apk` (adb install -r or copy to phone).
    Note: activity name changed (Quest -> Android) in 0.5.8 so an older home-screen shortcut
    is stale; the app updates in place because ApplicationId + signing key are unchanged.
 2. Start the app, pair the TrueGear vest (USER view CONNECT BLE, or DEV sidebar), tap
@@ -318,7 +323,9 @@ targetSdk 34, versionName 0.5.14 / versionCode 12, label "LibreHaptics Phone Rel
   `::1` passed 9/9 while IPv6 beacon discovery existed; the IPv6 beacon send/listen was
   removed again on request in 0.5.14. IPv4 regressions after removal: relay e2e 12/12,
   bHaptics 9/9, LibreHaptics route 13/13.
-- Verified (0.5.14): Android Release build 0/0; aapt2 versionName 0.5.14 / versionCode 12.
+- Verified (0.5.15): Android Release build 0/0; aapt2 versionName 0.5.15 / versionCode 13.
+  Heartbeat logic is code-level (service broadcasts at most 1 s apart); not yet observed on
+  a phone. 0.5.14: build 0/0, versionName 0.5.14 / versionCode 12.
 - Verified (PC relay unified route): LH packet builder byte-identical to C#
   `LH_EventPacket.CreateKinetic` / `CreateStopByHash` on fixed inputs; FNV-1a control
   vectors match. Real LibreHaptics `LoomLiteEngine` + `UdpEventReceiver` scratch harness

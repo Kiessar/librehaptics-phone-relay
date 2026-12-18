@@ -72,6 +72,7 @@ public sealed class LoomForegroundService : Service
 
     private BhapticsDeviceModel _configuredBhapticsModel = BhapticsDeviceModel.TactSuitX40;
     private string? _lastBroadcastJson;
+    private long _lastStatusBroadcastTicks;
     private volatile int _currentStatusTimerIntervalMs = Timeout.Infinite;
     private long _lastDiscoveryBroadcastTickMs;
     private (byte Main, bool LeftConn, byte LeftBatt, bool RightConn, byte RightBatt)? _lastTrueGearTelemetryUiSig;
@@ -129,6 +130,10 @@ public sealed class LoomForegroundService : Service
 
         PromoteToForeground("Initializing Loom.Lite...");
         InitializeRuntimeFromConfig();
+        var bootCfg = LoadConfig();
+        UpdateNotification(_hasActiveMediaProjection
+            ? "Loom.Lite + Audio-to-Haptics active"
+            : $"Loom.Lite active ({bootCfg.DspNormalFrequencyHz}/{bootCfg.DspCombatFrequencyHz} Hz)");
         _statusTimer = new System.Threading.Timer(_ => BroadcastStatusIfUiAttached(), null, Timeout.Infinite, Timeout.Infinite);
         _athTelemetryTimer = new System.Threading.Timer(_ => RecordAthTelemetrySample(), null, Timeout.Infinite, Timeout.Infinite);
         _idleTimer = new System.Threading.Timer(_ => CheckIdleAutoStop(), null, IdleCheckIntervalMs, IdleCheckIntervalMs);
@@ -1241,11 +1246,18 @@ public sealed class LoomForegroundService : Service
             string json = dto.ToJson();
             lock (_statusBroadcastLock)
             {
-                if (!force && string.Equals(json, _lastBroadcastJson, StringComparison.Ordinal))
+                // Heartbeat: the UI marks the service offline after 2.5 s without a status
+                // broadcast, so resend even an unchanged snapshot at least once per second.
+                long nowTicks = Stopwatch.GetTimestamp();
+                double sinceLastMs = _lastStatusBroadcastTicks == 0
+                    ? double.MaxValue
+                    : (nowTicks - _lastStatusBroadcastTicks) * 1000.0 / Stopwatch.Frequency;
+                if (!force && string.Equals(json, _lastBroadcastJson, StringComparison.Ordinal) && sinceLastMs < 1000.0)
                 {
                     return;
                 }
                 _lastBroadcastJson = json;
+                _lastStatusBroadcastTicks = nowTicks;
             }
 
             var intent = new Intent(LoomIpcContract.ActionStatusBroadcast);
