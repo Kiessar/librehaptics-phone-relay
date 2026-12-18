@@ -33,12 +33,21 @@ public sealed class PlayerConfig
     public int VirtualTrueGearListenPort { get; set; } = VirtualTrueGearServer.DefaultPort;
 
     /// <summary>
-    /// Phone relay fork: bind address for the TrueGear WS ingress (default loopback; "0.0.0.0"
-    /// exposes it on the LAN). Only the TrueGear emulator binds off-loopback; UDP ABI, bHaptics
-    /// and OWO ingress stay on 127.0.0.1. Non-loopback clients must present
-    /// <see cref="IngressAccessKey"/> (X-LH-Key header or ?key= query).
+    /// Phone relay fork: enables the phone-build security profile (loopback-only ingress by
+    /// default, access-key gate on the TrueGear WS ingress, UDP ABI / bHaptics pinned to
+    /// loopback, idle auto-stop). Forced on by PlayerConfig.Load when the hosting build reports
+    /// <c>PlatformCapabilities.IsPhoneRelay</c>; false everywhere else (Quest standalone and
+    /// desktop keep the upstream behaviour).
     /// </summary>
-    public string IngressBindAddress { get; set; } = "127.0.0.1";
+    public bool PhoneRelayMode { get; set; } = false;
+
+    /// <summary>
+    /// Phone relay fork: bind address for the TrueGear WS ingress. Default "0.0.0.0" matches the
+    /// upstream standalone behaviour; the phone build's CreateDefault sets "127.0.0.1" and the
+    /// user opts into LAN exposure in SETTINGS. Non-loopback clients must present
+    /// <see cref="IngressAccessKey"/> when phone mode is active.
+    /// </summary>
+    public string IngressBindAddress { get; set; } = "0.0.0.0";
 
     /// <summary>
     /// Shared access key required from LAN (non-loopback) clients of the TrueGear WS ingress.
@@ -144,8 +153,12 @@ public static class PlayerConfigStore
         if (capabilities != null)
         {
             cfg.GameCatalogUrl = capabilities.DefaultCatalogUrl;
-            // Secure default: ingress is loopback-only on every target. LAN exposure (phone relay)
-            // is an explicit opt-in in SETTINGS and is gated by an access key.
+            if (capabilities.IsPhoneRelay)
+            {
+                // Phone relay build: secure-by-default profile (see PhoneRelayMode).
+                cfg.PhoneRelayMode = true;
+                cfg.IngressBindAddress = "127.0.0.1";
+            }
         }
         if (!string.IsNullOrWhiteSpace(defaultPacksDirectory))
         {
@@ -168,6 +181,11 @@ public static class PlayerConfigStore
             string json = File.ReadAllText(path);
             var cfg = JsonSerializer.Deserialize<PlayerConfig>(json, JsonOptions)
                       ?? CreateDefault(capabilities, defaultPacksDirectory);
+            if (capabilities?.IsPhoneRelay == true)
+            {
+                // Existing config files from older builds lack the flag: force it on for the phone build.
+                cfg.PhoneRelayMode = true;
+            }
 
             if (string.Equals(cfg.GameCatalogUrl?.Trim(), LegacyDefaultCatalogUrl, StringComparison.OrdinalIgnoreCase))
             {

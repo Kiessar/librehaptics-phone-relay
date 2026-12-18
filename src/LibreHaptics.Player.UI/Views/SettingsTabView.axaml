@@ -55,7 +55,7 @@
         <StackPanel Spacing="12">
 
           <!-- Phone relay network (Android phone build) -->
-          <Border Classes="card" IsVisible="{Binding IsMobilePlatform}">
+          <Border Classes="card" IsVisible="{Binding IsPhoneRelayBuild}">
             <StackPanel Spacing="8">
               <TextBlock Text="PHONE RELAY NETWORK" Classes="section" />
               <TextBlock Text="{Binding NetworkStatusText}"

@@ -23,7 +23,8 @@ public sealed record PlatformCapabilities(
     string DefaultCatalogUrl,
     string DefaultPacksWatermark,
     string CatalogUrlWatermark,
-    string PlatformSummaryName)
+    string PlatformSummaryName,
+    bool IsPhoneRelay = false)
 {
     public bool IsDesktop => TargetKind != PlatformTargetKind.Standalone;
 

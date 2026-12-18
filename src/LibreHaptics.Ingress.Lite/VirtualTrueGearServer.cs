@@ -32,7 +32,7 @@ public sealed class VirtualTrueGearServer : IDisposable
     private readonly LoomLiteEngine _engine;
     private readonly int _listenPort;
     private readonly IPAddress _bindAddress;
-    private readonly string _accessKey;
+    private readonly string? _accessKey;
     private readonly IReadOnlyList<ActuatorDefinition> _trueGearTopology = DeviceTopologies.CreateTrueGearVest();
     private readonly ConcurrentDictionary<string, TrueGearEffectObject> _effAssets = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<TcpClient, byte> _activeClients = new();
@@ -52,7 +52,7 @@ public sealed class VirtualTrueGearServer : IDisposable
         _engine = engine ?? throw new ArgumentNullException(nameof(engine));
         _listenPort = listenPort;
         _bindAddress = bindAddress ?? IPAddress.Loopback;
-        _accessKey = accessKey?.Trim() ?? string.Empty;
+        _accessKey = accessKey?.Trim();
     }
 
     public void Start()
@@ -653,7 +653,8 @@ public sealed class VirtualTrueGearServer : IDisposable
     private bool IsAuthorizedRequest(string headers, bool isLoopback)
     {
         if (isLoopback) return true;
-        if (string.IsNullOrEmpty(_accessKey)) return false;
+        if (_accessKey is null) return true; // key gate disabled (non-phone builds: upstream behaviour)
+        if (_accessKey.Length == 0) return false; // phone mode without a configured key: fail closed
 
         string? provided = null;
         var headerMatch = Regex.Match(headers, @"\r\nX-LH-Key:\s*([^\r\n]+)", RegexOptions.IgnoreCase);

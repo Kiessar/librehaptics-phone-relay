@@ -104,7 +104,7 @@ public sealed class LoomRuntimeHost : IDisposable
     private int _bhapticsEnabledState = -1;
     private int _owoIngressPort = -1;
     private int _trueGearPort = -1;
-    private string _trueGearAccessKey = string.Empty;
+    private string? _trueGearAccessKey = null;
     private IPAddress? _udpBind;
     private IPAddress? _bhapticsBind;
     private IPAddress? _trueGearBind;
@@ -758,8 +758,11 @@ public sealed class LoomRuntimeHost : IDisposable
     {
         if (_engine == null) return;
         _emulatorWarnings.Clear();
-        IPAddress ingressBind = ResolveIngressBindAddress(cfg);
-        string accessKey = cfg.IngressAccessKey?.Trim() ?? string.Empty;
+        // Phone relay security profile only (PlatformCapabilities.IsPhoneRelay -> PlayerConfig.PhoneRelayMode).
+        // Everywhere else the TrueGear emulator keeps the upstream loopback bind with no key gate.
+        bool phoneRelay = cfg.PhoneRelayMode;
+        IPAddress ingressBind = phoneRelay ? ResolveIngressBindAddress(cfg) : IPAddress.Loopback;
+        string? accessKey = phoneRelay ? (cfg.IngressAccessKey?.Trim() ?? string.Empty) : null;
 
         // 1. UDP ABI ingress — loopback only (never exposed on the LAN; the LAN relay uses the keyed WS ingress)
         if (_udpReceiver == null || _udpPort != cfg.LocalUdpEventPort || _udpBind != IPAddress.Loopback)

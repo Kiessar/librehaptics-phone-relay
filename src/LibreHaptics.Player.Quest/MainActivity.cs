@@ -27,9 +27,10 @@ namespace LibreHaptics.Player.Quest;
 /// </summary>
 [Activity(
     Name = "org.librehaptics.player.quest.MainActivity",
-    Label = "LibreHaptics Phone Relay",
+    Label = "LibreHaptics Player Lite",
     MainLauncher = true,
     LaunchMode = LaunchMode.SingleTop,
+    ScreenOrientation = ScreenOrientation.Landscape,
     ResizeableActivity = true,
     ConfigurationChanges = ConfigChanges.Orientation | ConfigChanges.ScreenSize | ConfigChanges.ScreenLayout | ConfigChanges.SmallestScreenSize | ConfigChanges.Density | ConfigChanges.KeyboardHidden)]
 public sealed class MainActivity : AvaloniaMainActivity<App>, IPlatformHost, ILoomRuntimeController
@@ -64,7 +65,7 @@ public sealed class MainActivity : AvaloniaMainActivity<App>, IPlatformHost, ILo
     internal Visual? RootVisual { get; set; }
 
     public PlatformCapabilities Capabilities => PlatformCapabilities.QuestStandalone;
-    public string UserAgentProduct => "LibreHapticsPlayerLite-Phone";
+    public string UserAgentProduct => "LibreHapticsPlayerLite-Quest";
     public LoomServiceStatusDto? LastStatus { get; private set; }
     public event Action<LoomServiceStatusDto>? StatusUpdated;
 
@@ -596,7 +597,7 @@ public sealed class MainActivity : AvaloniaMainActivity<App>, IPlatformHost, ILo
         catch
         {
         }
-        return "v0.5.7";
+        return "v0.5.6";
     }
 
     private void EnsureLoomServiceStarted()

@@ -63,7 +63,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty] private string _packetHistoryFilePath = string.Empty;
     [ObservableProperty] private byte[] _liveVestLevels = new byte[42];
     [ObservableProperty] private string _activeVestChannelsText = "ACTIVE: 0/40";
-    [ObservableProperty] private string _appVersionText = "v0.5.7";
+    [ObservableProperty] private string _appVersionText = "v0.5.8";
 
     // --- Debug tab diagnostics ---
     [ObservableProperty] private string _shmStatusText = "SHM: inactive";
@@ -219,7 +219,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     public bool HasActiveGame => !string.IsNullOrWhiteSpace(ActiveGameId) && !string.Equals(ActiveGameId, "*", StringComparison.Ordinal);
 
-    public bool IsUserView => !IsDeveloperView;
+    public bool IsUserView => IsPhoneRelayBuild && !IsDeveloperView;
+    public bool IsPhoneRelayBuild => Capabilities.IsPhoneRelay;
     public TestEventsViewModel Test { get; }
     public bool IsMobilePlatform => !IsDesktopPlatform;
     public string ViewModeBadgeText => IsDeveloperView ? "DEV VIEW" : "USER VIEW";
@@ -329,7 +330,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         RebuildAvailableDevices();
 
         // Phone build (Standalone) opens in the simple USER view; desktop keeps the full DEV console.
-        InitializeRelayMonitor(platformHost.Capabilities.IsDesktop);
+        // USER view is phone-relay only; desktop and Quest builds open in the upstream DEV console.
+        InitializeRelayMonitor(developerDefault: platformHost.Capabilities.IsDesktop || !platformHost.Capabilities.IsPhoneRelay);
         Test = new TestEventsViewModel(this);
     }
 

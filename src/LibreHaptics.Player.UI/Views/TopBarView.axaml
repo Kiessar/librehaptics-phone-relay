@@ -44,6 +44,7 @@
 
       <!-- View mode switch: simple USER view / full DEV console -->
       <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6"
+                  IsVisible="{Binding IsPhoneRelayBuild}"
                   HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,8,0">
         <Button Classes="lh-btn" Content="USER"
                 Classes.lh-btn-primary="{Binding IsUserView}"
@@ -70,11 +71,11 @@
                      Foreground="{StaticResource LhTextSecondary}"
                      VerticalAlignment="Center" />
           <TextBlock Text="|" Foreground="{StaticResource LhBorderStrong}" FontSize="11" />
-          <Rectangle Width="7" Height="7" Fill="{Binding EventLinkBrush}" VerticalAlignment="Center" />
-          <TextBlock Text="PC" FontSize="10" FontFamily="monospace"
+          <Rectangle Width="7" Height="7" Fill="{Binding EventLinkBrush}" IsVisible="{Binding IsPhoneRelayBuild}" VerticalAlignment="Center" />
+          <TextBlock Text="PC" IsVisible="{Binding IsPhoneRelayBuild}" FontSize="10" FontFamily="monospace"
                      Foreground="{StaticResource LhTextMuted}" VerticalAlignment="Center" />
-          <Rectangle Width="7" Height="7" Fill="{Binding VestLinkBrush}" VerticalAlignment="Center" />
-          <TextBlock Text="VEST" FontSize="10" FontFamily="monospace"
+          <Rectangle Width="7" Height="7" Fill="{Binding VestLinkBrush}" IsVisible="{Binding IsPhoneRelayBuild}" VerticalAlignment="Center" />
+          <TextBlock Text="VEST" IsVisible="{Binding IsPhoneRelayBuild}" FontSize="10" FontFamily="monospace"
                      Foreground="{StaticResource LhTextMuted}" VerticalAlignment="Center" />
           <TextBlock Text="|"
                      IsVisible="{Binding HasActiveGame}"

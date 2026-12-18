@@ -47,7 +47,7 @@
             <TabItem Header="DEBUG">
               <views:DebugTabView />
             </TabItem>
-            <TabItem Header="TEST">
+            <TabItem Header="TEST" IsVisible="{Binding IsPhoneRelayBuild}">
               <views:TestEventsView DataContext="{Binding Test}" />
             </TabItem>
             <TabItem Header="SETTINGS">

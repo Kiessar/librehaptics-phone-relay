@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
           xmlns:tools="http://schemas.android.com/tools"
-          package="org.librehaptics.player.phone">
+          package="org.librehaptics.player.quest">
 
   <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="34" />
 
@@ -40,20 +40,25 @@
 
   <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
 
-  <application android:label="LibreHaptics Phone Relay"
+  <application android:label="LibreHaptics Player Lite"
                android:icon="@mipmap/ic_launcher"
                android:roundIcon="@mipmap/ic_launcher_round"
                android:allowBackup="false"
                android:supportsRtl="true">
 
-    <!-- Proces główny: lekki panel konfiguracji 2D Avalonia UI (oryginalny układ poziomy 16:9 z Meta Horizon OS;
-         w forku telefonu orientacja odblokowana - układ pozostaje projektowany pod szeroki ekran) -->
+    <!-- Proces główny: lekki panel konfiguracji 2D Avalonia UI (domyślny układ poziomy 16:9 w Meta Horizon OS) -->
     <activity android:name="org.librehaptics.player.quest.MainActivity"
               android:theme="@style/Theme.AppCompat.NoActionBar"
               android:exported="true"
               android:launchMode="singleTop"
+              android:screenOrientation="landscape"
               android:resizeableActivity="true"
               android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|density|keyboardHidden">
+      <layout android:defaultWidth="1024dp"
+              android:defaultHeight="576dp"
+              android:minWidth="800dp"
+              android:minHeight="450dp"
+              android:gravity="center" />
       <intent-filter>
         <action android:name="android.intent.action.MAIN" />
         <category android:name="android.intent.category.LAUNCHER" />
