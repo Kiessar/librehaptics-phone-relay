@@ -46,12 +46,12 @@
                android:allowBackup="false"
                android:supportsRtl="true">
 
-    <!-- Proces główny: lekki panel konfiguracji 2D Avalonia UI (domyślny układ poziomy 16:9 w Meta Horizon OS) -->
+    <!-- Proces główny: lekki panel konfiguracji 2D Avalonia UI (oryginalny układ poziomy 16:9 z Meta Horizon OS;
+         w forku telefonu orientacja odblokowana - układ pozostaje projektowany pod szeroki ekran) -->
     <activity android:name="org.librehaptics.player.quest.MainActivity"
               android:theme="@style/Theme.AppCompat.NoActionBar"
               android:exported="true"
               android:launchMode="singleTop"
-              android:screenOrientation="landscape"
               android:resizeableActivity="true"
               android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|density|keyboardHidden">
       <intent-filter>

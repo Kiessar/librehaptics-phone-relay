@@ -74,7 +74,8 @@ TrueGear ME01/ME02 vest
    non-loopback requests without a matching key (401), counts rejections.
 4. `LibreHaptics.Player.Quest.csproj` + `AndroidManifest.xml`: ApplicationId/package
    `org.librehaptics.player.phone`, label "LibreHaptics Phone Relay", Meta `<layout>` block
-   removed (landscape UI kept).
+   removed; screenOrientation lock removed (manifest + MainActivity attribute) so the phone
+   build can rotate; the UI is still the landscape canvas from Quest.
 5. `MainActivity.cs`: Activity label + UserAgentProduct renamed.
 6. UI: USER/DEV views, TEST view, phone relay network card, diagnostics (see Layout).
 
@@ -104,8 +105,8 @@ signed with `keys/phone-relay.keystore`, package `org.librehaptics.player.phone`
 
 ## Open points
 
-- UI is still the Quest landscape layout (adapted to the 870x390dp phone viewport, not
-  visually checked on a device).
+- UI is still the Quest landscape layout; rotation is unlocked but the 3-card layout in
+  portrait will be cramped (a phone-adaptive layout is still open).
 - First run without a vest: pairing not tested on a physical phone yet; the BLE bridge is the
   upstream AndroidTrueGearBleBridge (verified upstream for TrueGear BLE v2.1).
 - No mDNS auto-discovery; IP is passed manually.

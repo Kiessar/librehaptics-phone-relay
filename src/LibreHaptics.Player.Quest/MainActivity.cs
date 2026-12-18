@@ -30,7 +30,6 @@ namespace LibreHaptics.Player.Quest;
     Label = "LibreHaptics Phone Relay",
     MainLauncher = true,
     LaunchMode = LaunchMode.SingleTop,
-    ScreenOrientation = ScreenOrientation.Landscape,
     ResizeableActivity = true,
     ConfigurationChanges = ConfigChanges.Orientation | ConfigChanges.ScreenSize | ConfigChanges.ScreenLayout | ConfigChanges.SmallestScreenSize | ConfigChanges.Density | ConfigChanges.KeyboardHidden)]
 public sealed class MainActivity : AvaloniaMainActivity<App>, IPlatformHost, ILoomRuntimeController
