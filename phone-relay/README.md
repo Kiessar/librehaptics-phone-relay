@@ -242,7 +242,7 @@ Default `--route auto`: the relay scans for a running LibreHaptics desktop proce
   `.tact` key playback approximates the original ADSR scheduler (spatial hints + layer
   freq/decay + path keyframe timing, intensity passed as energy, duration → `decay_ms`).
 
-## UI on the phone (0.5.17)
+## UI on the phone (0.5.18)
 
 - Opens in USER view: colour-coded headline strip + pulsing dot while events arrive, three
   cards — EVENTS FROM PC (RECEIVING / WAITING / IDLE, count, last-event age), VEST (link +
@@ -254,6 +254,7 @@ Default `--route auto`: the relay scans for a running LibreHaptics desktop proce
   candidate numbers, client · IP and CANCEL; the headline also reads "PC wants to pair —
   pick the matching number".
 - Portrait/narrow layout: below 640 DIPs width the three state cards (EVENTS FROM PC, VEST, FROM YOUR PC) switch from 3 side-by-side columns to a vertical stack (EVENTS -> VEST -> FROM YOUR PC), and the battery footer turns vertical; re-evaluated on every SizeChanged (rotation).
+- 0.5.18: version label added to the top bar subtitle next to "Created by WeaVR" so it is visible in USER and DEV views; in portrait DEV the old sidebar footer (and its version) is inside the HARDWARE tab.
 - 0.5.16/0.5.17 connection fixes: (1) phone TrueGear WS and pairing listeners are IPv4-only
   again (discovery is IPv4 broadcast; the dual-stack IPv6Any wildcard was removed from
   ResolveIngressBindAddress / RelayPairingServer / VirtualTrueGearServer). (2) LoomRuntimeHost
@@ -294,14 +295,14 @@ Default `--route auto`: the relay scans for a running LibreHaptics desktop proce
 workload in `E:/dev/android-toolchain`, JDK 17, Android SDK 34; signing
 `E:/dev/librehaptics-phone/keys/phone-relay.keystore`).
 
-Built 2026-12-18: `dist/librehaptics-phone-relay-0.5.17.apk` (17.6 MB, arm64-v8a, minSdk 29,
-targetSdk 34, versionName 0.5.17 / versionCode 15, label "LibreHaptics Phone Relay", launchable
+Built 2026-12-18: `dist/librehaptics-phone-relay-0.5.18.apk` (17.6 MB, arm64-v8a, minSdk 29,
+targetSdk 34, versionName 0.5.18 / versionCode 16, label "LibreHaptics Phone Relay", launchable
 `org.librehaptics.player.android.MainActivity`, ApplicationId `org.librehaptics.player.phone`,
 0 warnings / 0 errors).
 
 ## Use
 
-1. Install `dist/librehaptics-phone-relay-0.5.17.apk` (adb install -r or copy to phone).
+1. Install `dist/librehaptics-phone-relay-0.5.18.apk` (adb install -r or copy to phone).
    Note: activity name changed (Quest -> Android) in 0.5.8 so an older home-screen shortcut
    is stale; the app updates in place because ApplicationId + signing key are unchanged.
 2. Start the app, pair the TrueGear vest (USER view CONNECT BLE, or DEV sidebar), tap

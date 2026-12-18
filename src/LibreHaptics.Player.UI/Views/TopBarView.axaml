@@ -38,6 +38,14 @@
                        FontFamily="monospace"
                        FontWeight="Bold"
                        Foreground="{StaticResource LhAccent}" />
+            <TextBlock Text="·"
+                       FontSize="9"
+                       FontFamily="monospace"
+                       Foreground="{StaticResource LhTextMuted}" />
+            <TextBlock Text="{Binding AppVersionText}"
+                       FontSize="9"
+                       FontFamily="monospace"
+                       Foreground="{StaticResource LhTextMuted}" />
           </StackPanel>
         </StackPanel>
       </StackPanel>
