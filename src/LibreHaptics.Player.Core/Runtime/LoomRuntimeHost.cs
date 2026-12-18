@@ -104,6 +104,7 @@ public sealed class LoomRuntimeHost : IDisposable
     private int _bhapticsEnabledState = -1;
     private int _owoIngressPort = -1;
     private int _trueGearPort = -1;
+    private string _trueGearAccessKey = string.Empty;
     private IPAddress? _udpBind;
     private IPAddress? _bhapticsBind;
     private IPAddress? _trueGearBind;
@@ -758,9 +759,10 @@ public sealed class LoomRuntimeHost : IDisposable
         if (_engine == null) return;
         _emulatorWarnings.Clear();
         IPAddress ingressBind = ResolveIngressBindAddress(cfg);
+        string accessKey = cfg.IngressAccessKey?.Trim() ?? string.Empty;
 
-        // 1. UDP ABI ingress
-        if (_udpReceiver == null || _udpPort != cfg.LocalUdpEventPort || _udpBind != ingressBind)
+        // 1. UDP ABI ingress — loopback only (never exposed on the LAN; the LAN relay uses the keyed WS ingress)
+        if (_udpReceiver == null || _udpPort != cfg.LocalUdpEventPort || _udpBind != IPAddress.Loopback)
         {
             if (_udpReceiver != null)
             {
@@ -770,11 +772,11 @@ public sealed class LoomRuntimeHost : IDisposable
             _udpPort = -1;
             try
             {
-                _udpReceiver = new UdpEventReceiver(_engine, cfg.LocalUdpEventPort, ingressBind);
+                _udpReceiver = new UdpEventReceiver(_engine, cfg.LocalUdpEventPort, IPAddress.Loopback);
                 _udpReceiver.ActiveGameAnnounced += QueueActiveGameIdChange;
                 _udpReceiver.Start();
                 _udpPort = cfg.LocalUdpEventPort;
-                _udpBind = ingressBind;
+                _udpBind = IPAddress.Loopback;
             }
             catch (SocketException ex) when (ex.SocketErrorCode == SocketError.AddressAlreadyInUse)
             {
@@ -835,7 +837,7 @@ public sealed class LoomRuntimeHost : IDisposable
             }
             _bhapticsEnabledState = 0;
         }
-        else if (_bhapticsServer == null || _bhapticsEnabledState != 1 || _bhapticsBind != ingressBind)
+        else if (_bhapticsServer == null || _bhapticsEnabledState != 1 || _bhapticsBind != IPAddress.Loopback)
         {
             if (_bhapticsServer != null)
             {
@@ -844,10 +846,10 @@ public sealed class LoomRuntimeHost : IDisposable
             }
             try
             {
-                _bhapticsServer = new VirtualBhapticsServer(_engine, bindAddress: ingressBind);
+                _bhapticsServer = new VirtualBhapticsServer(_engine, bindAddress: IPAddress.Loopback);
                 _bhapticsServer.Start();
                 _bhapticsEnabledState = 1;
-                _bhapticsBind = ingressBind;
+                _bhapticsBind = IPAddress.Loopback;
             }
             catch (SocketException ex) when (ex.SocketErrorCode == SocketError.AddressAlreadyInUse)
             {
@@ -925,7 +927,8 @@ public sealed class LoomRuntimeHost : IDisposable
             }
             _trueGearPort = -1;
         }
-        else if (_trueGearServer != null && _trueGearPort == cfg.VirtualTrueGearListenPort && _trueGearBind == ingressBind)
+        else if (_trueGearServer != null && _trueGearPort == cfg.VirtualTrueGearListenPort && _trueGearBind == ingressBind
+                 && string.Equals(_trueGearAccessKey, accessKey, StringComparison.Ordinal))
         {
             _trueGearServer.LoadEffAssetsFromDirectory(Path.Combine(cfg.PacksDirectory, "GeneralEffect"));
         }
@@ -939,11 +942,12 @@ public sealed class LoomRuntimeHost : IDisposable
             _trueGearPort = -1;
             try
             {
-                _trueGearServer = new VirtualTrueGearServer(_engine, cfg.VirtualTrueGearListenPort, ingressBind);
+                _trueGearServer = new VirtualTrueGearServer(_engine, cfg.VirtualTrueGearListenPort, ingressBind, accessKey);
                 _trueGearServer.LoadEffAssetsFromDirectory(Path.Combine(cfg.PacksDirectory, "GeneralEffect"));
                 _trueGearServer.Start();
                 _trueGearPort = cfg.VirtualTrueGearListenPort;
                 _trueGearBind = ingressBind;
+                _trueGearAccessKey = accessKey;
             }
             catch (SocketException ex) when (ex.SocketErrorCode == SocketError.AddressAlreadyInUse)
             {

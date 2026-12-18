@@ -66,7 +66,24 @@
               <CheckBox Content="{Binding ExposeIngressLabel}"
                         IsChecked="{Binding ExposeIngressOnLan}"
                         Foreground="{StaticResource LhTextPrimary}" />
-              <TextBlock Text="Press SAVE &amp; APPLY to rebind the emulator sockets without restarting the app."
+              <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                <StackPanel Grid.Column="0" Spacing="4">
+                  <TextBlock Text="ACCESS KEY (required from LAN clients)"
+                             FontSize="10" FontFamily="monospace"
+                             Foreground="{StaticResource LhTextMuted}" />
+                  <TextBox Classes="lh-input"
+                           Text="{Binding IngressAccessKey, Mode=TwoWay}"
+                           FontFamily="monospace" FontSize="12"
+                           Watermark="no key yet — CREATE KEY / NEW KEY" />
+                </StackPanel>
+                <Button Grid.Column="1" Classes="lh-btn" Content="NEW KEY"
+                        VerticalAlignment="Bottom" MinHeight="34"
+                        Command="{Binding RegenerateAccessKeyCommand}" />
+              </Grid>
+              <TextBlock Text="No key set — LAN clients are rejected until one exists."
+                         IsVisible="{Binding IsLanRelayMissingKey}"
+                         FontSize="11" FontFamily="monospace" Foreground="#F59E0B" TextWrapping="Wrap" />
+              <TextBlock Text="Only the TrueGear WS port (:18233) is exposed on WiFi and it requires this key (X-LH-Key header or ?key=). UDP ABI, bHaptics, OWO and CS2 GSI stay loopback-only. Loopback clients (TEST view) never need the key. Press SAVE &amp; APPLY to rebind/apply."
                          Classes="muted"
                          FontSize="11"
                          TextWrapping="Wrap" />

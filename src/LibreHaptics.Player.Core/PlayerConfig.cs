@@ -33,11 +33,18 @@ public sealed class PlayerConfig
     public int VirtualTrueGearListenPort { get; set; } = VirtualTrueGearServer.DefaultPort;
 
     /// <summary>
-    /// Bind address for the local emulator/ingress listeners (TrueGear/bHaptics WebSocket,
-    /// UDP ABI). Loopback on desktop; phone relay builds default to 0.0.0.0 so a PC on the
-    /// same LAN can reach the Android service.
+    /// Phone relay fork: bind address for the TrueGear WS ingress (default loopback; "0.0.0.0"
+    /// exposes it on the LAN). Only the TrueGear emulator binds off-loopback; UDP ABI, bHaptics
+    /// and OWO ingress stay on 127.0.0.1. Non-loopback clients must present
+    /// <see cref="IngressAccessKey"/> (X-LH-Key header or ?key= query).
     /// </summary>
     public string IngressBindAddress { get; set; } = "127.0.0.1";
+
+    /// <summary>
+    /// Shared access key required from LAN (non-loopback) clients of the TrueGear WS ingress.
+    /// Empty = LAN clients are rejected; loopback clients (phone TEST view, local mods) are always allowed.
+    /// </summary>
+    public string IngressAccessKey { get; set; } = string.Empty;
 
     /// <summary>Installed hardware cards displayed in the left device sidebar.</summary>
     public List<string> InstalledDeviceModules { get; set; } = new() { "TrueGearBle" };
@@ -130,9 +137,8 @@ public static class PlayerConfigStore
         if (capabilities != null)
         {
             cfg.GameCatalogUrl = capabilities.DefaultCatalogUrl;
-            // Android standalone (phone relay / Quest): accept ingress from the LAN, not just loopback.
-            if (capabilities.TargetKind == PlatformTargetKind.Standalone)
-                cfg.IngressBindAddress = "0.0.0.0";
+            // Secure default: ingress is loopback-only on every target. LAN exposure (phone relay)
+            // is an explicit opt-in in SETTINGS and is gated by an access key.
         }
         if (!string.IsNullOrWhiteSpace(defaultPacksDirectory))
         {

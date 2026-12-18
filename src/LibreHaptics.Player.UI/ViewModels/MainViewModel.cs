@@ -1,5 +1,6 @@
 using System.Collections.ObjectModel;
 using System.Net.NetworkInformation;
+using System.Security.Cryptography;
 using Avalonia.Media;
 using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
@@ -114,11 +115,14 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty] private string _userRelayHintText = "PC relay: python truegear_relay.py <this phone's IP>";
     [ObservableProperty] private string _ingressBindAddress = "127.0.0.1";
     [ObservableProperty] private bool _exposeIngressOnLan;
+    [ObservableProperty] private string _ingressAccessKey = string.Empty;
+    [ObservableProperty] private string _userCopyFeedbackText = string.Empty;
 
     // --- UX round: at-a-glance headline (USER) + extra diagnostics (DEV) ---
     private bool _serviceOnline;
     private bool _killSwitchEngaged;
     private DateTime _rateWindowUtc = DateTime.MinValue;
+    private DateTime _lastNetRefreshUtc = DateTime.MinValue;
     private long _rateWindowPackets;
 
     [ObservableProperty] private string _userHeadlineText = "Starting up…";
@@ -216,7 +220,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     public TestEventsViewModel Test { get; }
     public bool IsMobilePlatform => !IsDesktopPlatform;
     public string ViewModeBadgeText => IsDeveloperView ? "DEV VIEW" : "USER VIEW";
-    public string ExposeIngressLabel => $"Expose emulators on LAN (bind 0.0.0.0, phone relay) · now: {IngressBindAddress}";
+    public string ExposeIngressLabel => $"Accept the PC relay on this WiFi (TrueGear WS only, key required) · bind: {IngressBindAddress}";
+    public bool IsLanRelayReady => ExposeIngressOnLan && !string.IsNullOrWhiteSpace(IngressAccessKey);
+    public bool IsLanRelayOff => !ExposeIngressOnLan;
+    public bool IsLanRelayMissingKey => ExposeIngressOnLan && string.IsNullOrWhiteSpace(IngressAccessKey);
 
     public string ActiveGameBadgeText
     {
@@ -341,15 +348,56 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     {
         if (_isLoadingConfig) return;
         IngressBindAddress = value ? "0.0.0.0" : "127.0.0.1";
-        OnPropertyChanged(nameof(ExposeIngressLabel));
+        NotifyLanRelayStateChanged();
         UpdateNetworkStatus();
+        UpdateUserHeadline();
     }
 
     partial void OnIngressBindAddressChanged(string value)
     {
-        OnPropertyChanged(nameof(ExposeIngressLabel));
+        NotifyLanRelayStateChanged();
         UpdateNetworkStatus();
     }
+
+    partial void OnIngressAccessKeyChanged(string value)
+    {
+        NotifyLanRelayStateChanged();
+        UpdateNetworkStatus();
+        UpdateUserHeadline();
+    }
+
+    private void NotifyLanRelayStateChanged()
+    {
+        OnPropertyChanged(nameof(ExposeIngressLabel));
+        OnPropertyChanged(nameof(IsLanRelayReady));
+        OnPropertyChanged(nameof(IsLanRelayOff));
+        OnPropertyChanged(nameof(IsLanRelayMissingKey));
+    }
+
+    /// <summary>
+    /// One-tap secure opt-in for the USER view: turns the LAN relay on and, if needed, creates
+    /// a fresh access key before saving + reloading the runtime config.
+    /// </summary>
+    [RelayCommand]
+    private void EnableLanRelay()
+    {
+        if (string.IsNullOrWhiteSpace(IngressAccessKey))
+            IngressAccessKey = GenerateAccessKey();
+        ExposeIngressOnLan = true;
+        UpdateNetworkStatus();
+        UpdateUserHeadline();
+        SaveConfigAndReload();
+    }
+
+    [RelayCommand]
+    private void RegenerateAccessKey()
+    {
+        IngressAccessKey = GenerateAccessKey();
+        SettingsFeedbackText = "New access key generated — press SAVE & APPLY to activate it.";
+    }
+
+    private static string GenerateAccessKey() =>
+        Convert.ToHexString(RandomNumberGenerator.GetBytes(5)).ToLowerInvariant();
 
     /// <summary>Called every 250 ms: drives the "events received" pulse and last-event age on both views.</summary>
     private void UpdateRelayIndicators()
@@ -384,6 +432,12 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             _rateWindowUtc = now;
             _rateWindowPackets = ReceivedPackets;
         }
+        if ((now - _lastNetRefreshUtc).TotalSeconds >= 3.0)
+        {
+            // Keep the LAN IP / relay line fresh when WiFi comes up or the address changes.
+            _lastNetRefreshUtc = now;
+            UpdateNetworkStatus();
+        }
         PcLinkDebugText = $"PC link: {EventLinkStatusText} · {EventRateText} · {LastEventText}";
         UpdateUserHeadline();
     }
@@ -399,9 +453,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                     ? ("Live — haptics are going to the vest", "Events are arriving from the PC and the vest is connected.", UiPalette.StatusConnected)
                     : IsReceivingEvents
                         ? ("Events arriving — vest not connected", "Connect the vest with the button in the VEST card.", UiPalette.StatusWarning)
-                        : IsVestConnected
-                            ? ("Vest connected — waiting for the PC", "Start a game or mod on the PC and run the relay shown in FROM YOUR PC.", UiPalette.StatusConnected)
-                            : ("Idle — nothing connected yet", "Connect the vest, then start the PC relay (or run TEST in DEV view).", UiPalette.StatusDisconnected);
+                        : !IsLanRelayReady
+                            ? ("PC link is off", "Enable the PC link in FROM YOUR PC so this phone can receive the relay from your PC.", UiPalette.StatusWarning)
+                            : IsVestConnected
+                                ? ("Vest connected — waiting for the PC", "Start a game or mod on the PC and run the relay command shown in FROM YOUR PC.", UiPalette.StatusConnected)
+                                : ("Idle — nothing connected yet", "Connect the vest, then start the PC relay (or run TEST in DEV view).", UiPalette.StatusDisconnected);
         UserHeadlineText = text;
         UserStatusHintText = hint;
         UserHeadlineBrush = brush;
@@ -411,26 +467,40 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     {
         string bind = string.IsNullOrWhiteSpace(IngressBindAddress) ? "127.0.0.1" : IngressBindAddress.Trim();
         bool lan = bind is "0.0.0.0" or "::";
+        bool keySet = !string.IsNullOrWhiteSpace(IngressAccessKey);
         (string? ip, string iface) = GetLanEndpoint();
         string ipText = ip is null
             ? "no LAN IPv4 found (WiFi off?)"
             : $"{ip}{(iface.Length > 0 ? $" ({iface})" : "")}";
-        if (lan)
+        if (lan && keySet)
         {
             NetworkStatusText =
-                $"LAN IP: {ipText} · bind {bind} · TrueGear ws :{_cfgTrueGearPort} · UDP ABI :{_cfgUdpPort}";
+                $"LAN relay ON: {ipText} · ws :{_cfgTrueGearPort} · bind {bind} · access key required · UDP/bHaptics/OWO: loopback only";
             UserEndpointText = $"ws://{ip ?? "<phone-ip>"}:{_cfgTrueGearPort}";
-            UserRelayHintText = ip is null
-                ? $"Connect the phone to WiFi first, then run on the PC: python truegear_relay.py <phone-ip>  (add --udp for raw UDP :{_cfgUdpPort})"
-                : $"Run on the PC: python truegear_relay.py {ip}  (add --udp for raw UDP :{_cfgUdpPort})";
+            UserRelayHintText = $"Run on the PC: {BuildRelayCommandText(ip)}";
+        }
+        else if (lan)
+        {
+            NetworkStatusText =
+                $"LAN relay ON but NO access key: bind {bind} — every LAN client is rejected until a key exists (SETTINGS → NEW KEY) · IP: {ipText}";
+            UserEndpointText = "LAN on, but no access key yet";
+            UserRelayHintText = "Tap CREATE KEY to generate one and restart the relay.";
         }
         else
         {
             NetworkStatusText =
-                $"LAN OFF (bind {bind}) — enable the LAN checkbox in SETTINGS to accept the PC relay · LAN IP: {ipText}";
-            UserEndpointText = "LAN OFF — enable \"Expose emulators on LAN\" in SETTINGS";
-            UserRelayHintText = "The emulator sockets are bound to loopback only.";
+                $"PC link OFF (loopback {bind} only) — enable the LAN relay in SETTINGS or in the USER view · LAN IP: {ipText}";
+            UserEndpointText = "PC link is off";
+            UserRelayHintText = "Enable it to accept haptics events from the PC relay on this WiFi. Protected by an access key.";
         }
+    }
+
+    /// <summary>The exact command line to run on the PC (includes the access key when set).</summary>
+    public string BuildRelayCommandText(string? ip = null)
+    {
+        ip ??= GetLanEndpoint().Ip;
+        string keyPart = string.IsNullOrWhiteSpace(IngressAccessKey) ? string.Empty : $" --key {IngressAccessKey.Trim()}";
+        return $"python truegear_relay.py {ip ?? "<phone-ip>"}{keyPart}";
     }
 
     private string BuildEmulatorSummary()
@@ -440,7 +510,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                $" · bHaptics {(EnableBhapticsEmulator ? "ON" : "OFF")}" +
                $" · OWO {(EnableOwoEmulator ? "ON" : "OFF")}" +
                $" · CS2 GSI {(EnableCs2GsiBridge ? "ON" : "OFF")}" +
-               $" · LAN bind {(ExposeIngressOnLan ? "ON" : "OFF")} ({IngressBindAddress})";
+               $" · LAN relay {(ExposeIngressOnLan ? (string.IsNullOrWhiteSpace(IngressAccessKey) ? "ON (NO KEY)" : "ON (key required)") : "OFF")} ({IngressBindAddress})";
     }
 
     /// <summary>Multi-line snapshot for copy/paste into a bug report (DEV -> DEBUG -> COPY DIAGNOSTICS).</summary>
@@ -652,6 +722,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         EnableOwoEmulator = cfg.EnableOwoEmulator;
         EnableCs2GsiBridge = cfg.EnableCs2GsiBridge;
         IngressBindAddress = string.IsNullOrWhiteSpace(cfg.IngressBindAddress) ? "127.0.0.1" : cfg.IngressBindAddress.Trim();
+        IngressAccessKey = cfg.IngressAccessKey ?? string.Empty;
         ExposeIngressOnLan = IngressBindAddress is "0.0.0.0" or "::";
         _cfgTrueGearPort = cfg.VirtualTrueGearListenPort > 0 ? cfg.VirtualTrueGearListenPort : 18233;
         _cfgUdpPort = cfg.LocalUdpEventPort > 0 ? cfg.LocalUdpEventPort : 19800;
@@ -1162,6 +1233,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         cfg.EnableOwoEmulator = EnableOwoEmulator;
         cfg.EnableCs2GsiBridge = EnableCs2GsiBridge;
         cfg.IngressBindAddress = ExposeIngressOnLan ? "0.0.0.0" : "127.0.0.1";
+        cfg.IngressAccessKey = IngressAccessKey?.Trim() ?? string.Empty;
         EmulatorSummaryText = BuildEmulatorSummary();
 
         AudioToHaptics.WriteToConfig(cfg);
