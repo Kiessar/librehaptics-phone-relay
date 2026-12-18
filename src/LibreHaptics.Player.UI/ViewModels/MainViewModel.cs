@@ -199,6 +199,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     public bool HasActiveGame => !string.IsNullOrWhiteSpace(ActiveGameId) && !string.Equals(ActiveGameId, "*", StringComparison.Ordinal);
 
     public bool IsUserView => !IsDeveloperView;
+    public TestEventsViewModel Test { get; }
     public bool IsMobilePlatform => !IsDesktopPlatform;
     public string ViewModeBadgeText => IsDeveloperView ? "DEV VIEW" : "USER VIEW";
     public string ExposeIngressLabel => $"Expose emulators on LAN (bind 0.0.0.0, phone relay) · now: {IngressBindAddress}";
@@ -250,6 +251,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         RebuildAvailableDevices();
         IsDeveloperView = true; // design-time preview shows the full console
         UpdateNetworkStatus();
+        Test = new TestEventsViewModel(this);
     }
 
     public MainViewModel(
@@ -293,6 +295,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
         // Phone build (Standalone) opens in the simple USER view; desktop keeps the full DEV console.
         InitializeRelayMonitor(platformHost.Capabilities.IsDesktop);
+        Test = new TestEventsViewModel(this);
     }
 
     private void InitializeRelayMonitor(bool developerDefault)

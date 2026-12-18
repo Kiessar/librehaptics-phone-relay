@@ -47,6 +47,9 @@
             <TabItem Header="DEBUG">
               <views:DebugTabView />
             </TabItem>
+            <TabItem Header="TEST">
+              <views:TestEventsView DataContext="{Binding Test}" />
+            </TabItem>
             <TabItem Header="SETTINGS">
               <views:SettingsTabView />
             </TabItem>
