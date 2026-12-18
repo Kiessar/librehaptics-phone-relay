@@ -83,6 +83,13 @@
               <TextBlock Text="No key set — LAN clients are rejected until one exists."
                          IsVisible="{Binding IsLanRelayMissingKey}"
                          FontSize="11" FontFamily="monospace" Foreground="#F59E0B" TextWrapping="Wrap" />
+              <StackPanel Orientation="Horizontal" Spacing="10">
+                <TextBlock Text="IDLE AUTO-STOP (MIN, 0 = OFF)" FontSize="10" FontFamily="monospace"
+                           Foreground="{StaticResource LhTextMuted}" VerticalAlignment="Center" />
+                <TextBox Classes="lh-input" Width="64" Text="{Binding IdleStopMinutesText, Mode=TwoWay}"
+                         FontFamily="monospace" FontSize="12" />
+              </StackPanel>
+              <TextBlock Text="{Binding IdleStopLabel}" Classes="muted" FontSize="11" TextWrapping="Wrap" />
               <TextBlock Text="Only the TrueGear WS port (:18233) is exposed on WiFi and it requires this key (X-LH-Key header or ?key=). UDP ABI, bHaptics, OWO and CS2 GSI stay loopback-only. Loopback clients (TEST view) never need the key. Press SAVE &amp; APPLY to rebind/apply."
                          Classes="muted"
                          FontSize="11"

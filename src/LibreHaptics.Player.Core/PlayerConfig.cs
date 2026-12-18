@@ -73,6 +73,13 @@ public sealed class PlayerConfig
     /// <summary>Optional async diagnostic JSONL packet logging to disk (off by default).</summary>
     public bool DebugLogPacketsToDisk { get; set; } = false;
 
+    /// <summary>
+    /// Phone relay battery saver: stop the Android background service when no haptic input
+    /// (WS/UDP/ATH packets or UI commands) has arrived for this many minutes while the app UI
+    /// is in the background. 0 disables the timeout. Ignored on desktop.
+    /// </summary>
+    public int IdleStopMinutes { get; set; } = 10;
+
     /// <summary>Persistent per-game target mod folder overrides (filesystem path or Android SAF content:// URI).</summary>
     public Dictionary<string, string> GameTargetFolders { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 

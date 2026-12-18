@@ -37,6 +37,26 @@ TrueGear ME01/ME02 vest
 - Diagnostics copied from DEV -> DEBUG list the key state only ("key required"), never the
   key value.
 
+## Screen off, battery and turning it off
+
+- Screen off: the app keeps relaying. `:loom_service` is a foreground service
+  (ConnectedDevice/MediaProjection/SpecialUse), START_STICKY; the activity only detaches the
+  UI on pause, so the TrueGear WS ingress, the BLE link and ATH keep running with the screen
+  off. Deep Doze / OEM WiFi power save may delay delivery while idle; BATTERY EXEMPTION in
+  SETTINGS (upstream prompt, REQUEST_IGNORE_BATTERY_OPTIMIZATIONS) makes it reliable. No wake
+  lock or WiFi lock is held.
+- Turning the WiFi relay off again: USER view FROM YOUR PC -> TURN OFF PC LINK (rebinds to
+  loopback 127.0.0.1 and saves) or uncheck the SETTINGS box. STOP HAPTICS only gates output;
+  the service keeps running.
+- Stopping the background service now: STOP SERVICE (USER view footer) sends STOP_SERVICE to
+  `:loom_service`, which drops the notification and stops itself (BLE, engine and audio capture
+  released in OnDestroy). START SERVICE, or simply reopening/resuming the app, brings it back.
+- Idle auto-stop (new, default 10 min): when the UI is in the background and no haptic input
+  arrived for `IdleStopMinutes` (WS/UDP/ATH packets, IPC commands, BLE binds all count), the
+  service stops itself (checked every 30 s). `0` disables it. Editable in SETTINGS -> PHONE
+  RELAY NETWORK -> IDLE AUTO-STOP (MIN) and shown in the USER footer as "Auto-sleep: N min idle".
+  With the PC link on, the relay only works again after the app is opened/started.
+
 ## Layout
 
 - `repo/` - clone of github.com/LibreHaptics/LibreHaptics at b416f4a with the fork edits below.
@@ -81,9 +101,10 @@ TrueGear ME01/ME02 vest
 
 ## Use
 
-Built 2026-12-17 with `build-phone-apk.sh Release` (0 warnings, 0 errors):
-`dist/librehaptics-phone-relay-0.5.6.apk` (17.5 MB, arm64-v8a, minSdk 29, targetSdk 34,
-signed with `keys/phone-relay.keystore`, package `org.librehaptics.player.phone`).
+Built 2026-12-18 with `build-phone-apk.sh Release` (0 warnings, 0 errors):
+`dist/librehaptics-phone-relay-0.5.7.apk` (17.5 MB, arm64-v8a, minSdk 29, targetSdk 34,
+versionName 0.5.7 / versionCode 5, signed with `keys/phone-relay.keystore`, package
+`org.librehaptics.player.phone`).
 
 1. Install the APK (`adb install -r <apk>` or copy to phone), start the app, pair the TrueGear
    vest (USER view CONNECT BLE, or DEV sidebar), then tap ENABLE PC LINK in FROM YOUR PC
@@ -96,12 +117,14 @@ signed with `keys/phone-relay.keystore`, package `org.librehaptics.player.phone`
 
 ## Verification status
 
-- Verified: APK builds clean; relay `--key` header injection tested against a fake upstream
+- Verified (0.5.7): APK builds clean after adding the stop-service IPC, IdleStopMinutes config,
+  the idle timer and the UI controls; aapt2 confirms versionName 0.5.7 / versionCode 5.
+  Also verified from 0.5.6: APK builds clean; relay `--key` header injection tested against a fake upstream
   (header present with `--key`, absent + warning without); phone-side key check exercised via
   reflection harness (8/8 cases: loopback bypass, missing/wrong/right header, query param,
   case-insensitivity, fail-closed with empty key).
 - Not verified on hardware: no phone/vest attached, BLE pairing, real LAN IP connectivity,
-  UI rendering on a phone screen.
+  idle auto-stop firing/delivery with screen off, UI rendering on a phone screen.
 
 ## Open points
 

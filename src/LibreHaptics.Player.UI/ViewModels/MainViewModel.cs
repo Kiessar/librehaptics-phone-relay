@@ -63,7 +63,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty] private string _packetHistoryFilePath = string.Empty;
     [ObservableProperty] private byte[] _liveVestLevels = new byte[42];
     [ObservableProperty] private string _activeVestChannelsText = "ACTIVE: 0/40";
-    [ObservableProperty] private string _appVersionText = "v0.5.6";
+    [ObservableProperty] private string _appVersionText = "v0.5.7";
 
     // --- Debug tab diagnostics ---
     [ObservableProperty] private string _shmStatusText = "SHM: inactive";
@@ -117,9 +117,12 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty] private bool _exposeIngressOnLan;
     [ObservableProperty] private string _ingressAccessKey = string.Empty;
     [ObservableProperty] private string _userCopyFeedbackText = string.Empty;
+    [ObservableProperty] private string _idleStopMinutesText = "10";
+    [ObservableProperty] private string _idleStopLabel = "Idle auto-stop: stop the background service after 10 min with no haptics input while the app is in the background. 0 = off.";
 
     // --- UX round: at-a-glance headline (USER) + extra diagnostics (DEV) ---
     private bool _serviceOnline;
+    private DateTime _lastServiceStatusUtc = DateTime.MinValue;
     private bool _killSwitchEngaged;
     private DateTime _rateWindowUtc = DateTime.MinValue;
     private DateTime _lastNetRefreshUtc = DateTime.MinValue;
@@ -224,6 +227,15 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     public bool IsLanRelayReady => ExposeIngressOnLan && !string.IsNullOrWhiteSpace(IngressAccessKey);
     public bool IsLanRelayOff => !ExposeIngressOnLan;
     public bool IsLanRelayMissingKey => ExposeIngressOnLan && string.IsNullOrWhiteSpace(IngressAccessKey);
+    public bool IsServiceOnline => _serviceOnline;
+    public bool IsServiceStopped => !_serviceOnline;
+    public int ParsedIdleStopMinutes => int.TryParse(IdleStopMinutesText?.Trim(), out int m) ? Math.Clamp(m, 0, 1440) : -1;
+    public string IdleStopShortLabel => ParsedIdleStopMinutes switch
+    {
+        < 0 => string.Empty,
+        0 => "Idle auto-stop: OFF",
+        var m => $"Auto-sleep: {m} min idle"
+    };
 
     public string ActiveGameBadgeText
     {
@@ -399,11 +411,66 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private static string GenerateAccessKey() =>
         Convert.ToHexString(RandomNumberGenerator.GetBytes(5)).ToLowerInvariant();
 
+    partial void OnIdleStopMinutesTextChanged(string value)
+    {
+        RebuildIdleStopSummary();
+    }
+
+    private void RebuildIdleStopSummary()
+    {
+        int m = ParsedIdleStopMinutes;
+        IdleStopLabel = m < 0
+            ? "Enter whole minutes (0 = never auto-stop)."
+            : m == 0
+                ? "Idle auto-stop OFF — the background service runs until you stop it."
+                : $"Idle auto-stop: stop the background service after {m} min with no haptics input while the app is in the background (0 = off). Reopen the app to restart it.";
+        OnPropertyChanged(nameof(IdleStopShortLabel));
+    }
+
+    /// <summary>Turn the WiFi relay off again: back to loopback-only and save.</summary>
+    [RelayCommand]
+    private void DisableLanRelay()
+    {
+        ExposeIngressOnLan = false;
+        UpdateNetworkStatus();
+        UpdateUserHeadline();
+        SaveConfigAndReload();
+    }
+
+    /// <summary>Immediately stop the Android background service (disconnects BLE, saves battery).</summary>
+    [RelayCommand]
+    private void StopBackgroundService()
+    {
+        if (_runtime == null) return;
+        _runtime.SendCommand(LoomIpcContract.ActionStopService);
+        DebugFeedbackText = "Stop requested — background service stops now";
+    }
+
+    /// <summary>Restart the background service after a manual or idle auto-stop.</summary>
+    [RelayCommand]
+    private void StartBackgroundService()
+    {
+        if (_runtime == null) return;
+        _runtime.Start();
+        _runtime.SendCommand(LoomIpcContract.ActionUiAttached);
+        DebugFeedbackText = "Start requested — background service starting";
+    }
+
     /// <summary>Called every 250 ms: drives the "events received" pulse and last-event age on both views.</summary>
     private void UpdateRelayIndicators()
     {
         if (_disposed) return;
         DateTime now = DateTime.UtcNow;
+        // No status broadcast for 2.5 s while the UI is attached -> the service stopped/died.
+        if (_serviceOnline && _lastServiceStatusUtc != DateTime.MinValue &&
+            (now - _lastServiceStatusUtc).TotalSeconds > 2.5)
+        {
+            _serviceOnline = false;
+            ServiceBadgeText = "OFFLINE";
+            ServiceStatusBrush = UiPalette.StatusDisconnected;
+            OnPropertyChanged(nameof(IsServiceOnline));
+            OnPropertyChanged(nameof(IsServiceStopped));
+        }
         bool receiving = _lastPacketUtc != DateTime.MinValue
                          && (now - _lastPacketUtc).TotalMilliseconds < 1500;
         if (IsReceivingEvents != receiving)
@@ -519,6 +586,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         var sb = new System.Text.StringBuilder(640);
         sb.AppendLine($"LibreHaptics Phone Relay {AppVersionText} · {PlatformBadgeText} · {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
         sb.AppendLine($"Service: {ServiceBadgeText} · Kill switch: {(KillSwitchActive ? "ENGAGED" : "off")}");
+        sb.AppendLine($"Idle auto-stop: {(ParsedIdleStopMinutes < 0 ? "invalid input" : ParsedIdleStopMinutes == 0 ? "OFF" : ParsedIdleStopMinutes + " min")} (background service; phone build)");
         sb.AppendLine($"Clock: {ClockStatusText} · Voices: {ActiveVoices}");
         sb.AppendLine(UdpStatusText);
         sb.AppendLine(BleDiagnosticsText);
@@ -724,6 +792,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         IngressBindAddress = string.IsNullOrWhiteSpace(cfg.IngressBindAddress) ? "127.0.0.1" : cfg.IngressBindAddress.Trim();
         IngressAccessKey = cfg.IngressAccessKey ?? string.Empty;
         ExposeIngressOnLan = IngressBindAddress is "0.0.0.0" or "::";
+        IdleStopMinutesText = Math.Clamp(cfg.IdleStopMinutes, 0, 1440).ToString();
+        RebuildIdleStopSummary();
         _cfgTrueGearPort = cfg.VirtualTrueGearListenPort > 0 ? cfg.VirtualTrueGearListenPort : 18233;
         _cfgUdpPort = cfg.LocalUdpEventPort > 0 ? cfg.LocalUdpEventPort : 19800;
         UpdateNetworkStatus();
@@ -767,6 +837,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         PeakChargeUc = dto.PeakChargeUc;
         KillSwitchActive = dto.KillSwitchActive;
         _serviceOnline = dto.EngineRunning;
+        _lastServiceStatusUtc = DateTime.UtcNow;
+        OnPropertyChanged(nameof(IsServiceOnline));
+        OnPropertyChanged(nameof(IsServiceStopped));
         _killSwitchEngaged = dto.KillSwitchActive;
 
         ClockStatusText = $"{dto.ClockMode} ({dto.ClockFrequencyHz} Hz)";
@@ -1234,6 +1307,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         cfg.EnableCs2GsiBridge = EnableCs2GsiBridge;
         cfg.IngressBindAddress = ExposeIngressOnLan ? "0.0.0.0" : "127.0.0.1";
         cfg.IngressAccessKey = IngressAccessKey?.Trim() ?? string.Empty;
+        cfg.IdleStopMinutes = ParsedIdleStopMinutes < 0 ? 10 : ParsedIdleStopMinutes;
+        IdleStopMinutesText = cfg.IdleStopMinutes.ToString();
         EmulatorSummaryText = BuildEmulatorSummary();
 
         AudioToHaptics.WriteToConfig(cfg);

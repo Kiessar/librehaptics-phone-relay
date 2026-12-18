@@ -14,6 +14,7 @@ public static class LoomIpcContract
 
     // UI -> Runtime actions
     public const string ActionStartEngine = "org.librehaptics.action.START_ENGINE";
+    public const string ActionStopService = "org.librehaptics.action.STOP_SERVICE";
     public const string ActionKillSwitch = "org.librehaptics.action.KILL_SWITCH";
     public const string ActionResetKillSwitch = "org.librehaptics.action.RESET_KILL_SWITCH";
     public const string ActionReloadConfig = "org.librehaptics.action.RELOAD_CONFIG";

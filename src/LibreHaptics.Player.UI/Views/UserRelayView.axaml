@@ -22,7 +22,7 @@
     </Style>
   </UserControl.Styles>
 
-  <Grid RowDefinitions="Auto,*" RowSpacing="8" Margin="10,0,10,10">
+  <Grid RowDefinitions="Auto,*,Auto" RowSpacing="8" Margin="10,0,10,10">
 
     <!-- At a glance: one sentence + the next step, colour-coded -->
     <Border Grid.Row="0" Classes="panel" Padding="12,8"
@@ -120,10 +120,22 @@
               <TextBlock Text="{Binding UserCopyFeedbackText}" FontSize="10" FontFamily="monospace"
                          Foreground="#4ADE80" VerticalAlignment="Center" />
             </StackPanel>
+            <Button Classes="lh-btn" Content="TURN OFF PC LINK" MinHeight="30"
+                    Command="{Binding DisableLanRelayCommand}" HorizontalAlignment="Stretch" />
           </StackPanel>
         </StackPanel>
       </Border>
 
     </Grid>
+
+    <!-- Battery footer: auto-sleep status + manual stop/start of the background service -->
+    <StackPanel Grid.Row="2" Orientation="Horizontal" Spacing="10" HorizontalAlignment="Center">
+      <TextBlock Text="{Binding IdleStopShortLabel}" FontSize="10"
+                 Foreground="{StaticResource LhTextMuted}" VerticalAlignment="Center" />
+      <Button Classes="lh-btn" Content="STOP SERVICE" MinHeight="28"
+              Command="{Binding StopBackgroundServiceCommand}" IsVisible="{Binding IsServiceOnline}" />
+      <Button Classes="lh-btn-primary" Content="START SERVICE" MinHeight="28"
+              Command="{Binding StartBackgroundServiceCommand}" IsVisible="{Binding IsServiceStopped}" />
+    </StackPanel>
   </Grid>
 </UserControl>

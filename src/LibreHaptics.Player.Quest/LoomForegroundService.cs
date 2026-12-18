@@ -72,6 +72,12 @@ public sealed class LoomForegroundService : Service
     private bool _hadUiDetachedSinceGameSet;
     private long _lastGamePacketTicks;
 
+    // Idle auto-stop (battery saver): stop the service when no haptic input arrived for IdleStopMinutes while the UI is detached.
+    private const int IdleCheckIntervalMs = 30000;
+    private System.Threading.Timer? _idleTimer;
+    private long _lastActivityUtcTicks = DateTime.UtcNow.Ticks;
+    private int _idleStopInProgress;
+
     private sealed class LoomServiceBinder : Binder
     {
     }
@@ -111,6 +117,7 @@ public sealed class LoomForegroundService : Service
         InitializeRuntimeFromConfig();
         _statusTimer = new System.Threading.Timer(_ => BroadcastStatusIfUiAttached(), null, Timeout.Infinite, Timeout.Infinite);
         _athTelemetryTimer = new System.Threading.Timer(_ => RecordAthTelemetrySample(), null, Timeout.Infinite, Timeout.Infinite);
+        _idleTimer = new System.Threading.Timer(_ => CheckIdleAutoStop(), null, IdleCheckIntervalMs, IdleCheckIntervalMs);
 
         string? pendingGame;
         bool hasPendingBind;
@@ -178,6 +185,7 @@ public sealed class LoomForegroundService : Service
 
     public override IBinder? OnBind(Intent? intent)
     {
+        TouchActivity();
         lock (RuntimeLock)
         {
             _isGameBound = true;
@@ -251,6 +259,7 @@ public sealed class LoomForegroundService : Service
 
     public override StartCommandResult OnStartCommand(Intent? intent, StartCommandFlags flags, int startId)
     {
+        TouchActivity();
         if (!_isForegroundPromoted)
         {
             var bootCfg = LoadQuestConfig();
@@ -483,8 +492,12 @@ public sealed class LoomForegroundService : Service
                 BroadcastStatusIfUiAttached();
                 break;
 
+            case LoomIpcContract.ActionStopService:
+                return StopServiceNow("Background service stopped from the app");
+
             case LoomIpcContract.ActionUiAttached:
                 _uiAttached = true;
+                TouchActivity();
                 _host?.SetLiveVestPreviewEnabled(true);
                 lock (_statusBroadcastLock)
                 {
@@ -524,6 +537,7 @@ public sealed class LoomForegroundService : Service
 
             case LoomIpcContract.ActionUiDetached:
                 _uiAttached = false;
+                TouchActivity();
                 _host?.SetLiveVestPreviewEnabled(false);
                 SetStatusTimerInterval(Timeout.Infinite, dueTimeMs: Timeout.Infinite);
                 lock (_statusBroadcastLock)
@@ -925,6 +939,7 @@ public sealed class LoomForegroundService : Service
 
     private void OnPacketEnqueued(string? sourceKey)
     {
+        TouchActivity();
         if (!string.Equals(sourceKey, AudioToHapticsProcessor.AudioSourceKey, StringComparison.Ordinal))
         {
             Volatile.Write(ref _lastGamePacketTicks, Stopwatch.GetTimestamp());
@@ -1217,6 +1232,42 @@ public sealed class LoomForegroundService : Service
         }
     }
 
+    private void TouchActivity() =>
+        Volatile.Write(ref _lastActivityUtcTicks, DateTime.UtcNow.Ticks);
+
+    /// <summary>Stop the foreground service cleanly (removes the notification, releases BLE + projection in OnDestroy).</summary>
+    private StartCommandResult StopServiceNow(string notificationText)
+    {
+        try { UpdateNotification(notificationText); } catch { }
+        try { StopForeground(StopForegroundFlags.Remove); } catch { }
+        StopSelf();
+        return StartCommandResult.NotSticky;
+    }
+
+    /// <summary>
+    /// Battery saver: runs every 30 s; when the UI is in the background and no haptic input arrived
+    /// for IdleStopMinutes (0 = disabled), the service stops itself. The app reopens/resumes it.
+    /// </summary>
+    private void CheckIdleAutoStop()
+    {
+        try
+        {
+            if (_uiAttached) return;
+            if (Volatile.Read(ref _idleStopInProgress) != 0) return;
+            int minutes = LoadQuestConfig().IdleStopMinutes;
+            if (minutes <= 0) return;
+            long lastTicks = Volatile.Read(ref _lastActivityUtcTicks);
+            long nowTicks = DateTime.UtcNow.Ticks;
+            if (lastTicks <= 0 || nowTicks - lastTicks < minutes * TimeSpan.TicksPerMinute) return;
+            if (Interlocked.CompareExchange(ref _idleStopInProgress, 1, 0) != 0) return;
+            StopServiceNow($"Idle {minutes} min - background service stopped (open the app to resume)");
+        }
+        catch
+        {
+            Volatile.Write(ref _idleStopInProgress, 0);
+        }
+    }
+
     public override void OnDestroy()
     {
         lock (ExternalBindLock)
@@ -1227,6 +1278,7 @@ public sealed class LoomForegroundService : Service
         _uiAttached = false;
         _statusTimer?.Dispose();
         _athTelemetryTimer?.Dispose();
+        _idleTimer?.Dispose();
         StopAudioCaptureInternal(downgradeForeground: false);
         _isForegroundPromoted = false;
 
