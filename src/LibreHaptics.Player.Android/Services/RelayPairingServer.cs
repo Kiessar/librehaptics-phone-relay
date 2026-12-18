@@ -17,6 +17,8 @@ public sealed class RelayPairingServer : IDisposable
 {
     private readonly Action<string> _onKeyEstablished;
     private readonly Action _onPromptChanged;
+    private readonly Action? _onHeartbeat;
+    private readonly Func<string?>? _accessKeyProvider;
     private readonly object _lock = new();
     private TcpListener? _listener;
     private CancellationTokenSource? _cts;
@@ -35,10 +37,13 @@ public sealed class RelayPairingServer : IDisposable
 
     /// <param name="onKeyEstablished">Called with the derived access key after the user accepted (persist + reload).</param>
     /// <param name="onPromptChanged">Called when a prompt appears or disappears (broadcast status).</param>
-    public RelayPairingServer(Action<string> onKeyEstablished, Action onPromptChanged)
+    public RelayPairingServer(Action<string> onKeyEstablished, Action onPromptChanged,
+        Action? onHeartbeat = null, Func<string?>? accessKeyProvider = null)
     {
         _onKeyEstablished = onKeyEstablished;
         _onPromptChanged = onPromptChanged;
+        _onHeartbeat = onHeartbeat;
+        _accessKeyProvider = accessKeyProvider;
     }
 
     /// <summary>
@@ -190,6 +195,24 @@ public sealed class RelayPairingServer : IDisposable
                 if (root.ValueKind != JsonValueKind.Object) return;
 
                 string op = GetString(root, "op");
+                if (op == "keepalive")
+                {
+                    string expectedKey = _accessKeyProvider?.Invoke() ?? string.Empty;
+                    string sentKey = GetString(root, "key").Trim();
+                    if (expectedKey.Length > 0)
+                    {
+                        byte[] a = Encoding.UTF8.GetBytes(expectedKey);
+                        byte[] b = Encoding.UTF8.GetBytes(sentKey);
+                        if (a.Length != b.Length || !CryptographicOperations.FixedTimeEquals(a, b))
+                        {
+                            SendLine(stream, "{\"op\":\"keepalive_ack\",\"status\":\"unauthorized\"}");
+                            return;
+                        }
+                    }
+                    _onHeartbeat?.Invoke();
+                    SendLine(stream, "{\"op\":\"keepalive_ack\",\"status\":\"ok\"}");
+                    return;
+                }
                 if (op != "pair_begin" && op != "pair")
                 {
                     SendLine(stream, "{\"op\":\"pair_result\",\"status\":\"unknown_op\"}");

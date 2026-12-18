@@ -48,7 +48,7 @@ DISCOVERY_PORT = 19877
 CONTROL_PORT = 18234
 UI_PORT = 18290
 PROTOCOL = "lhrelay1"
-RELAY_VERSION = "0.5.20"
+RELAY_VERSION = "0.5.21"
 MAX_HTTP_HEADER = 32768
 DISCOVERY_FRESH_SECONDS = 8.0
 
@@ -423,7 +423,7 @@ def pair_worker(state: RelayState, phone_id: str, ip: str, ctl: int, name: str, 
                 raise RuntimeError("key confirmation failed (proof mismatch)")
             with state.lock:
                 state.paired[phone_id] = {"name": name, "key": derived, "last_ip": ip, "last_scope": scope,
-                                          "last_family": "6" if ":" in ip else "4"}
+                                          "last_family": "6" if ":" in ip else "4", "ctl": ctl}
                 state.selected_id = phone_id
                 state.save_store_locked()
             state.log(f"paired with {name}: shared key established ({derived[:4]}...) - relay will use it automatically")
@@ -1985,6 +1985,57 @@ def start_ui(state: RelayState) -> None:
 
 # ----------------------------------------------------------------------------- main
 
+def heartbeat_loop(state: RelayState, interval: float) -> None:
+    """Non-haptic keepalive: tells the phone's background service the PC is still alive.
+
+    Uses the pairing TCP channel op "keepalive" (no TrueGear frames, no vibration); the phone
+    answers keepalive_ack and refreshes its idle-auto-stop timestamp. Logs only transitions.
+    """
+    last_ok: bool | None = None
+    while True:
+        time.sleep(interval)
+        target = state.resolve_target()
+        if not target:
+            continue
+        pid = target.get("id")
+        ctl = state.control_port
+        with state.lock:
+            ph = state.phones.get(pid) if pid else None
+            rec = state.paired.get(pid) if pid else None
+            if ph and ph.get("ctl"):
+                ctl = int(ph["ctl"])
+            elif rec and rec.get("ctl"):
+                ctl = int(rec["ctl"])
+        name = target.get("name") or target.get("ip")
+        ok = False
+        detail = ""
+        sock = None
+        try:
+            sock = tcp_connect(target["ip"], ctl, timeout=2.0, scope=int(target.get("scope") or 0))
+            sock.settimeout(2.0)
+            req = {"op": "keepalive", "proto": PROTOCOL, "client": socket.gethostname() + " Relay",
+                   "key": target.get("key") or ""}
+            sock.sendall((json.dumps(req) + "\n").encode("utf-8"))
+            reader = sock.makefile("rb")
+            line = reader.readline(2048)
+            msg = json.loads(line.decode("utf-8", "replace")) if line else {}
+            ok = msg.get("op") == "keepalive_ack" and msg.get("status") == "ok"
+            detail = str(msg.get("status") or "no reply")
+        except Exception as exc:
+            detail = str(exc)
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+        if ok and last_ok is not True:
+            state.log(f"[heartbeat] keepalive to {name} ({target['ip']}:{ctl}) active - phone will not idle-stop while relay runs")
+        elif not ok and last_ok is not False:
+            state.log(f"[heartbeat] keepalive to {name} ({target['ip']}:{ctl}) failed: {detail}")
+        last_ok = ok
+
+
 def main() -> None:
     print(f"[relay] truegear_relay.py v{RELAY_VERSION} ({os.path.abspath(__file__)})", flush=True)
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -2014,6 +2065,8 @@ def main() -> None:
                     help=f"bHaptics legacy WebSocket port (default {BHAPTICS_LEGACY_PORT}, 0 off)")
     ap.add_argument("--prefer-ipv6", action="store_true",
                     help="when a phone is discovered over both families use its IPv6 address (default: IPv4 first, IPv6 fallback)")
+    ap.add_argument("--heartbeat-seconds", type=float, default=20.0,
+                    help="how often to send a non-haptic keepalive to the phone so its background service stays alive (0 = off, default 20)")
     args = ap.parse_args()
 
     manual_phone = args.phone.strip() if args.phone else None
@@ -2037,6 +2090,8 @@ def main() -> None:
 
     stop = threading.Event()
     threading.Thread(target=discovery_loop, args=(state, stop), daemon=True, name="discovery").start()
+    if args.heartbeat_seconds and args.heartbeat_seconds > 0:
+        threading.Thread(target=heartbeat_loop, args=(state, args.heartbeat_seconds), daemon=True, name="heartbeat").start()
     if not args.no_ui:
         start_ui(state)
     if args.udp:

@@ -242,7 +242,7 @@ Default `--route auto`: the relay scans for a running LibreHaptics desktop proce
   `.tact` key playback approximates the original ADSR scheduler (spatial hints + layer
   freq/decay + path keyframe timing, intensity passed as energy, duration → `decay_ms`).
 
-## UI on the phone (0.5.20)
+## UI on the phone (0.5.21)
 
 - Opens in USER view: colour-coded headline strip + pulsing dot while events arrive, three
   cards — EVENTS FROM PC (RECEIVING / WAITING / IDLE, count, last-event age), VEST (link +
@@ -254,6 +254,7 @@ Default `--route auto`: the relay scans for a running LibreHaptics desktop proce
   candidate numbers, client · IP and CANCEL; the headline also reads "PC wants to pair —
   pick the matching number".
 - Portrait/narrow layout: below 640 DIPs width the three state cards (EVENTS FROM PC, VEST, FROM YOUR PC) switch from 3 side-by-side columns to a vertical stack (EVENTS -> VEST -> FROM YOUR PC), and the battery footer turns vertical; re-evaluated on every SizeChanged (rotation).
+- 0.5.21 keepalive (no vibration): while the PC relay runs it sends `{"op":"keepalive","proto":"lhrelay1","key":"..."}` every `--heartbeat-seconds` (default 20 s, 0 off) to the paired phone's control TCP port. Phone `RelayPairingServer` checks the key (FixedTimeEquals, empty key allowed before pairing), calls `TouchActivity` and answers `keepalive_ack ok` — no WS frame, no haptic command, nothing sent to the vest. This stops the phone foreground service from hitting the 10-minute idle auto-stop when the UI is detached/screen off while the relay/player is running. Relay logs one line when heartbeat becomes active or fails. Needs BOTH new files (phone side is new in 0.5.21; an older APK answers unknown_op). Verified: mock TCP control server received 3 keepalives in 4 s with the configured key; relay logged `[heartbeat] ... active`; APK Release build 0/0, versionName 0.5.21 / code 19.
 - PC relay 0.5.20: fixed a JavaScript SYNTAX ERROR in the embedded web UI (`route` line had a duplicated `:`), which aborted the whole script: the page rendered static HTML only - no version string, no phone row rendering, and NO PAIR button. Verified in a headless browser against the real relay: header reads v0.5.20, a mock phone renders ONLINE with a PAIR button, and /api/state exposes relay_version. This is why the earlier 0.5.19 version/PAIR changes were not visible in the browser. Do not judge the relay by an old process: stop every running truegear_relay.py, run the new file, and hard-refresh with Ctrl+F5; the header must read v0.5.20.
 - PC relay 0.5.19: `truegear_relay.py` now prints `[relay] truegear_relay.py v0.5.19 (absolute path)` on startup, shows `v0.5.19` in the web UI header and exposes `relay_version` in `/api/state`. The PAIR / RE-PAIR button is rendered for every listed phone (not only `online` ones), so an OFFLINE row still lets you click PAIR and see the exact error in the pairing card/web alert. Only one relay file should be run: the release asset / `dist/truegear_relay.py`; `repo/phone-relay/pc-relay/truegear_relay.py` is the tracked source and `pc-relay/truegear_relay.py` is kept byte-identical.
 - 0.5.18: version label added to the top bar subtitle next to "Created by WeaVR" so it is visible in USER and DEV views; in portrait DEV the old sidebar footer (and its version) is inside the HARDWARE tab.
@@ -297,14 +298,14 @@ Default `--route auto`: the relay scans for a running LibreHaptics desktop proce
 workload in `E:/dev/android-toolchain`, JDK 17, Android SDK 34; signing
 `E:/dev/librehaptics-phone/keys/phone-relay.keystore`).
 
-Built 2026-12-18: `dist/librehaptics-phone-relay-0.5.20.apk` (17.6 MB, arm64-v8a, minSdk 29,
-targetSdk 34, versionName 0.5.20 / versionCode 18, label "LibreHaptics Phone Relay", launchable
+Built 2026-12-18: `dist/librehaptics-phone-relay-0.5.21.apk` (17.6 MB, arm64-v8a, minSdk 29,
+targetSdk 34, versionName 0.5.21 / versionCode 19, label "LibreHaptics Phone Relay", launchable
 `org.librehaptics.player.android.MainActivity`, ApplicationId `org.librehaptics.player.phone`,
 0 warnings / 0 errors).
 
 ## Use
 
-1. Install `dist/librehaptics-phone-relay-0.5.20.apk` (adb install -r or copy to phone).
+1. Install `dist/librehaptics-phone-relay-0.5.21.apk` (adb install -r or copy to phone).
    Note: activity name changed (Quest -> Android) in 0.5.8 so an older home-screen shortcut
    is stale; the app updates in place because ApplicationId + signing key are unchanged.
 2. Start the app, pair the TrueGear vest (USER view CONNECT BLE, or DEV sidebar), tap

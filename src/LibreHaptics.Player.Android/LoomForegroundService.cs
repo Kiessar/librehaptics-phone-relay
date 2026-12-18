@@ -635,7 +635,8 @@ public sealed class LoomForegroundService : Service
                 _relayAccessKey = cfg.PhoneRelayMode ? key : null;
                 if (lanOn && !_relayLanOn)
                 {
-                    _pairingServer = new RelayPairingServer(OnRelayKeyEstablished, () => BroadcastStatusIfUiAttached(force: true));
+                    _pairingServer = new RelayPairingServer(OnRelayKeyEstablished, () => BroadcastStatusIfUiAttached(force: true),
+                        TouchActivity, () => _relayAccessKey);
                     _pairingServer.Start();
                     _beacon = new RelayBeaconBroadcaster(ResolveBeaconId(), ResolveBeaconName());
                     _beacon.SetHasKey(key.Length > 0);
