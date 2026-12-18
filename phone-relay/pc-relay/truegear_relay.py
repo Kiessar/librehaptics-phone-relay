@@ -48,6 +48,7 @@ DISCOVERY_PORT = 19877
 CONTROL_PORT = 18234
 UI_PORT = 18290
 PROTOCOL = "lhrelay1"
+RELAY_VERSION = "0.5.19"
 MAX_HTTP_HEADER = 32768
 DISCOVERY_FRESH_SECONDS = 8.0
 
@@ -297,7 +298,7 @@ class RelayState:
             phones.sort(key=lambda p: (not p["online"], p["name"].lower()))
             target = self.resolve_target()
             return {
-                "protocol": PROTOCOL, "ui_port": self.ui_port, "listen_port": self.listen_port,
+                "protocol": PROTOCOL, "relay_version": RELAY_VERSION, "ui_port": self.ui_port, "listen_port": self.listen_port,
                 "discovery_port": self.discovery_port, "control_port": self.control_port,
                 "phones": phones,
                 "target": ({"id": target["id"], "name": target["name"], "ip": target["ip"], "scope": target.get("scope", 0),
@@ -1751,7 +1752,7 @@ pre#logs{margin:0;font:11px var(--mono);color:#aab2bd;white-space:pre-wrap;max-h
 </style></head>
 <body>
 <header>
-  <div class="brand"><span id="relayDot" class="dot off"></span>LibreHaptics <b>Phone Relay</b></div>
+  <div class="brand"><span id="relayDot" class="dot off"></span>LibreHaptics <b>Phone Relay</b> <span id="ver" style="font:11px var(--mono);color:var(--muted)"></span></div>
   <div style="text-align:right"><div id="target" class="target">connecting...</div><div id="route" class="target"></div></div>
 </header>
 <main>
@@ -1810,6 +1811,7 @@ function sendTest(pattern){
 function render(){
   if(!state) return;
   const t=state.target;
+  $('ver').textContent = state.relay_version ? ('v'+state.relay_version) : '';
   $('target').textContent = t ? ((t.source==='paired'?'paired: ':'manual: ')+t.name+' ('+t.ip+')') : 'no phone selected - pair one below';
   $('relayDot').className='dot '+(t?'on':'off');
   const r=state.router;
@@ -1824,7 +1826,7 @@ function render(){
       const id=esc(p.id), n=esc(p.name), ip=esc(p.ip);
       const other=(p.ip6 && p.ip6!==p.ip)?(' &middot; IPv6 '+esc(p.ip6)):((p.ip4 && p.ip4!==p.ip)?(' &middot; IPv4 '+esc(p.ip4)):'');
       const use=(p.paired && !p.selected)?'<button onclick="act(\'select\',{id:\''+id+'\'})">USE</button>':'';
-      const pair=p.online?'<button class="primary" onclick="act(\'pair\',{id:\''+id+'\'})">'+(p.paired?'RE-PAIR':'PAIR')+'</button>':'';
+      const pair='<button class="primary" onclick="act(\'pair\',{id:\''+id+'\'})">'+(p.paired?'RE-PAIR':'PAIR')+'</button>';
       const forget=p.paired?'<button class="ghost" onclick="act(\'forget\',{id:\''+id+'\'})">FORGET</button>':'';
       return '<div class="phone"><div><div class="name">'+n+
         '<span class="badge '+(p.online?'on':'off')+'">'+(p.online?'ONLINE':'OFFLINE')+'</span>'+
@@ -1985,6 +1987,7 @@ def start_ui(state: RelayState) -> None:
 # ----------------------------------------------------------------------------- main
 
 def main() -> None:
+    print(f"[relay] truegear_relay.py v{RELAY_VERSION} ({os.path.abspath(__file__)})", flush=True)
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("phone", nargs="?", default=None,
                     help="legacy: fixed phone IP/hostname (skip discovery; still needs --key unless paired)")
