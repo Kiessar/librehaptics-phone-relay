@@ -31,6 +31,8 @@ public sealed class VirtualTrueGearServer : IDisposable
 
     private readonly LoomLiteEngine _engine;
     private readonly int _listenPort;
+    private readonly IPAddress _bindAddress;
+    private readonly string? _accessKey;
     private readonly IReadOnlyList<ActuatorDefinition> _trueGearTopology = DeviceTopologies.CreateTrueGearVest();
     private readonly ConcurrentDictionary<string, TrueGearEffectObject> _effAssets = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<TcpClient, byte> _activeClients = new();
@@ -42,12 +44,15 @@ public sealed class VirtualTrueGearServer : IDisposable
 
     public int BoundPort { get; private set; }
     public long ProcessedMessageCount { get; private set; }
+    public long RejectedUnauthorizedCount { get; private set; }
     public int RegisteredEffAssetCount => _effAssets.Count;
 
-    public VirtualTrueGearServer(LoomLiteEngine engine, int listenPort = DefaultPort)
+    public VirtualTrueGearServer(LoomLiteEngine engine, int listenPort = DefaultPort, IPAddress? bindAddress = null, string? accessKey = null)
     {
         _engine = engine ?? throw new ArgumentNullException(nameof(engine));
         _listenPort = listenPort;
+        _bindAddress = bindAddress ?? IPAddress.Loopback;
+        _accessKey = accessKey?.Trim();
     }
 
     public void Start()
@@ -59,7 +64,7 @@ public sealed class VirtualTrueGearServer : IDisposable
         TcpListener? listener = null;
         try
         {
-            listener = new TcpListener(IPAddress.Loopback, _listenPort);
+            listener = new TcpListener(_bindAddress, _listenPort);
             listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
             listener.Start();
             _listener = listener;
@@ -143,6 +148,7 @@ public sealed class VirtualTrueGearServer : IDisposable
             try
             {
                 var client = await listener.AcceptTcpClientAsync(ct).ConfigureAwait(false);
+                try { client.NoDelay = true; } catch { }
                 _ = Task.Run(() => HandleClientAsync(client, ct), ct);
             }
             catch (OperationCanceledException)
@@ -170,6 +176,23 @@ public sealed class VirtualTrueGearServer : IDisposable
                 using var stream = client.GetStream();
                 string headers = await ReadHttpHeadersAsync(stream, ct).ConfigureAwait(false);
                 if (string.IsNullOrEmpty(headers)) return;
+
+                // LAN (non-loopback) clients must present the shared access key; loopback clients
+                // (phone TEST view, local mods) are always allowed.
+                bool isLoopback = client.Client.RemoteEndPoint is IPEndPoint remoteEp
+                                  && IsLoopbackAddress(remoteEp.Address);
+                if (!IsAuthorizedRequest(headers, isLoopback))
+                {
+                    RejectedUnauthorizedCount++;
+                    byte[] denied = Encoding.ASCII.GetBytes(
+                        "HTTP/1.1 401 Unauthorized\r\n" +
+                        "Content-Type: text/plain\r\n" +
+                        "Content-Length: 26\r\n" +
+                        "Connection: close\r\n\r\n" +
+                        "LAN key required for relay");
+                    await stream.WriteAsync(denied, ct).ConfigureAwait(false);
+                    return;
+                }
 
                 if (TryExtractWebSocketKey(headers, out string wsKey))
                 {
@@ -622,6 +645,45 @@ public sealed class VirtualTrueGearServer : IDisposable
         }
         key = string.Empty;
         return false;
+    }
+
+    /// <summary>
+    /// Loopback check for a dual-stack listener: IPv4 loopback arrives as ::ffff:127.0.0.1 on the
+    /// IPv6 socket, so map v4-mapped addresses back before IsLoopback.
+    /// </summary>
+    private static bool IsLoopbackAddress(IPAddress address)
+    {
+        if (address.IsIPv4MappedToIPv6) address = address.MapToIPv4();
+        return IPAddress.IsLoopback(address);
+    }
+
+    /// <summary>
+    /// True when the request may reach the emulator: loopback is always allowed; any other address
+    /// requires a configured access key matching the X-LH-Key header or ?key= query parameter.
+    /// </summary>
+    private bool IsAuthorizedRequest(string headers, bool isLoopback)
+    {
+        if (isLoopback) return true;
+        if (_accessKey is null) return true; // key gate disabled (non-phone builds: upstream behaviour)
+        if (_accessKey.Length == 0) return false; // phone mode without a configured key: fail closed
+
+        string? provided = null;
+        var headerMatch = Regex.Match(headers, @"\r\nX-LH-Key:\s*([^\r\n]+)", RegexOptions.IgnoreCase);
+        if (headerMatch.Success)
+        {
+            provided = headerMatch.Groups[1].Value.Trim();
+        }
+        else
+        {
+            var queryMatch = Regex.Match(headers, @"^[A-Z]+\s+\S*[?&]key=([^&\s]+)", RegexOptions.IgnoreCase);
+            if (queryMatch.Success)
+                provided = Uri.UnescapeDataString(queryMatch.Groups[1].Value);
+        }
+        if (string.IsNullOrEmpty(provided)) return false;
+
+        byte[] a = Encoding.UTF8.GetBytes(provided);
+        byte[] b = Encoding.UTF8.GetBytes(_accessKey);
+        return a.Length == b.Length && CryptographicOperations.FixedTimeEquals(a, b);
     }
 
     private static string ComputeWebSocketAccept(string key)

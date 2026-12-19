@@ -1,0 +1,48 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-android</TargetFramework>
+    <SupportedOSPlatformVersion>29</SupportedOSPlatformVersion>
+    <CheckEolWorkloads>false</CheckEolWorkloads>
+    <CheckEolTargetFramework>false</CheckEolTargetFramework>
+    <ApplicationId>org.librehaptics.player.phone</ApplicationId>
+    <ApplicationVersion>4</ApplicationVersion>
+    <ApplicationDisplayVersion>0.5.6</ApplicationDisplayVersion>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>
+    <RuntimeIdentifiers>android-arm64</RuntimeIdentifiers>
+    <AndroidPackageFormat>apk</AndroidPackageFormat>
+    <EmbedAssembliesIntoApk>true</EmbedAssembliesIntoApk>
+  </PropertyGroup>
+
+  <!-- Opcjonalne podpisywanie Release APK (przez właściwości MSBuild lub zmienne środowiskowe LH_KEYSTORE_*) -->
+  <PropertyGroup Condition="'$(Configuration)' == 'Release' And ('$(AndroidSigningKeyStore)' != '' Or '$(LH_KEYSTORE_PATH)' != '')">
+    <AndroidKeyStore>true</AndroidKeyStore>
+    <AndroidSigningKeyStore Condition="'$(AndroidSigningKeyStore)' == ''">$(LH_KEYSTORE_PATH)</AndroidSigningKeyStore>
+    <AndroidSigningStorePass Condition="'$(AndroidSigningStorePass)' == ''">$(LH_KEYSTORE_PASS)</AndroidSigningStorePass>
+    <AndroidSigningKeyAlias Condition="'$(AndroidSigningKeyAlias)' == '' And '$(LH_KEY_ALIAS)' != ''">$(LH_KEY_ALIAS)</AndroidSigningKeyAlias>
+    <AndroidSigningKeyAlias Condition="'$(AndroidSigningKeyAlias)' == ''">librehaptics</AndroidSigningKeyAlias>
+    <AndroidSigningKeyPass Condition="'$(AndroidSigningKeyPass)' == ''">$(LH_KEY_PASS)</AndroidSigningKeyPass>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Avalonia" Version="11.3.9" />
+    <PackageReference Include="Avalonia.Android" Version="11.3.9" />
+    <PackageReference Include="Avalonia.Themes.Fluent" Version="11.3.9" />
+    <PackageReference Include="Avalonia.Fonts.Inter" Version="11.3.9" />
+    <PackageReference Include="CommunityToolkit.Mvvm" Version="8.4.1" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\LibreHaptics.Common\LibreHaptics.Common.csproj" />
+    <ProjectReference Include="..\LibreHaptics.HAL\LibreHaptics.HAL.csproj" />
+    <ProjectReference Include="..\LibreHaptics.HAL.Android\LibreHaptics.HAL.Android.csproj" />
+    <ProjectReference Include="..\LibreHaptics.Loom.Lite\LibreHaptics.Loom.Lite.csproj" />
+    <ProjectReference Include="..\LibreHaptics.Ingress.Lite\LibreHaptics.Ingress.Lite.csproj" />
+    <ProjectReference Include="..\LibreHaptics.Player.Core\LibreHaptics.Player.Core.csproj" />
+    <ProjectReference Include="..\LibreHaptics.Player.UI\LibreHaptics.Player.UI.csproj" />
+  </ItemGroup>
+
+</Project>

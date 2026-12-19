@@ -1,0 +1,174 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:vm="using:LibreHaptics.Player.UI.ViewModels"
+             x:Class="LibreHaptics.Player.UI.Views.UserRelayView"
+             x:DataType="vm:MainViewModel">
+
+  <UserControl.Styles>
+    <Style Selector="TextBlock.pulse">
+      <Setter Property="Opacity" Value="0.35" />
+    </Style>
+    <Style Selector="TextBlock.pulse.on">
+      <Style.Animations>
+        <Animation Duration="0:0:0.9" IterationCount="INFINITE" PlaybackDirection="Alternate">
+          <KeyFrame Cue="0%">
+            <Setter Property="Opacity" Value="1" />
+          </KeyFrame>
+          <KeyFrame Cue="100%">
+            <Setter Property="Opacity" Value="0.25" />
+          </KeyFrame>
+        </Animation>
+      </Style.Animations>
+    </Style>
+  </UserControl.Styles>
+
+  <Grid x:Name="RootGrid" RowDefinitions="Auto,*,Auto" RowSpacing="8" Margin="10,0,10,10">
+
+    <!-- At a glance: one sentence + the next step, colour-coded -->
+    <Border Grid.Row="0" Classes="panel" Padding="12,8"
+            BorderBrush="{Binding UserHeadlineBrush}" BorderThickness="1">
+      <StackPanel Spacing="2">
+        <StackPanel Orientation="Horizontal" Spacing="8">
+          <TextBlock Text="●" FontSize="17" Foreground="{Binding UserHeadlineBrush}"
+                     Classes="pulse" Classes.on="{Binding IsReceivingEvents}" VerticalAlignment="Center" />
+          <TextBlock Text="{Binding UserHeadlineText}" FontSize="15" FontWeight="Bold"
+                     Foreground="{Binding UserHeadlineBrush}" VerticalAlignment="Center" TextWrapping="Wrap" />
+        </StackPanel>
+        <TextBlock Text="{Binding UserStatusHintText}" FontSize="11"
+                   Foreground="{StaticResource LhTextSecondary}" TextWrapping="Wrap" />
+      </StackPanel>
+    </Border>
+
+    <Grid x:Name="CardsGrid" Grid.Row="1" ColumnDefinitions="*,*,*" RowDefinitions="*" ColumnSpacing="10">
+
+      <!-- EVENTS FROM PC -->
+      <Border x:Name="EventsCard" Grid.Column="0" Grid.Row="0" Classes="card" Padding="12"
+              BorderBrush="{Binding EventLinkBrush}" BorderThickness="1">
+        <StackPanel Spacing="6" VerticalAlignment="Center">
+          <TextBlock Text="EVENTS FROM PC" Classes="section" />
+          <StackPanel Orientation="Horizontal" Spacing="8">
+            <TextBlock Text="●" FontSize="24" Foreground="{Binding EventLinkBrush}"
+                       Classes="pulse" Classes.on="{Binding IsReceivingEvents}" VerticalAlignment="Center" />
+            <TextBlock Text="{Binding EventLinkStatusText}" FontSize="17" FontWeight="Bold"
+                       Foreground="{Binding EventLinkBrush}" VerticalAlignment="Center" TextWrapping="Wrap" />
+          </StackPanel>
+          <TextBlock Text="{Binding ReceivedPackets, StringFormat='{}{0} events received'}"
+                     FontSize="12" FontFamily="monospace" Foreground="{StaticResource LhTextSecondary}" />
+          <TextBlock Text="{Binding LastEventText}" FontSize="12" FontFamily="monospace"
+                     Foreground="{StaticResource LhTextMuted}" TextWrapping="Wrap" />
+        </StackPanel>
+      </Border>
+
+      <!-- VEST LINK -->
+      <Border x:Name="VestCard" Grid.Column="1" Grid.Row="0" Classes="card" Padding="12"
+              BorderBrush="{Binding VestLinkBrush}" BorderThickness="1">
+        <StackPanel Spacing="6" VerticalAlignment="Center">
+          <TextBlock Text="VEST" Classes="section" />
+          <StackPanel Orientation="Horizontal" Spacing="8">
+            <TextBlock Text="●" FontSize="24" Foreground="{Binding VestLinkBrush}" VerticalAlignment="Center" />
+            <TextBlock Text="{Binding VestLinkStatusText}" FontSize="17" FontWeight="Bold"
+                       Foreground="{Binding VestLinkBrush}" VerticalAlignment="Center" TextWrapping="Wrap" />
+          </StackPanel>
+          <TextBlock Text="{Binding VestBatteryText}" FontSize="12" FontFamily="monospace"
+                     Foreground="{StaticResource LhTextSecondary}" />
+          <Button Classes="lh-btn-primary" IsVisible="{Binding !IsVestConnected}"
+                  Content="{Binding PrimaryVest.ScanButtonText, FallbackValue='CONNECT BLE'}"
+                  Command="{Binding PrimaryVest.ConnectCommand}"
+                  MinHeight="36" HorizontalAlignment="Stretch" />
+          <Button Classes="lh-btn" IsVisible="{Binding IsVestConnected}"
+                  Content="RELEASE FOR PC"
+                  Command="{Binding PrimaryVest.ReleaseForPcCommand}"
+                  MinHeight="34" HorizontalAlignment="Stretch" />
+          <TextBlock Text="{Binding PrimaryVest.ScanHintText, FallbackValue='Tap to pair over Bluetooth. Not found? Use the DEV view sidebar.'}"
+                     IsVisible="{Binding !IsVestConnected}"
+                     FontSize="11" Classes="muted" TextWrapping="Wrap" />
+        </StackPanel>
+      </Border>
+
+      <!-- FROM YOUR PC -->
+      <Border x:Name="PcCard" Grid.Column="2" Grid.Row="0" Classes="card" Padding="12">
+        <Panel VerticalAlignment="Center">
+        <StackPanel Spacing="6" VerticalAlignment="Center">
+          <TextBlock Text="FROM YOUR PC" Classes="section" />
+
+          <!-- PC link off: secure opt-in -->
+          <StackPanel Spacing="6" IsVisible="{Binding IsLanRelayOff}">
+            <TextBlock Text="PC link is off" FontSize="16" FontWeight="SemiBold"
+                       Foreground="{StaticResource LhTextSecondary}" />
+            <TextBlock Text="Turn it on to receive haptic events from your PC over WiFi. A random access key is created and required from the PC."
+                       FontSize="11" Classes="muted" TextWrapping="Wrap" />
+            <Button Classes="lh-btn-primary" Content="ENABLE PC LINK" MinHeight="36"
+                    Command="{Binding EnableLanRelayCommand}" HorizontalAlignment="Stretch" />
+          </StackPanel>
+
+          <!-- LAN on but key missing -->
+          <StackPanel Spacing="6" IsVisible="{Binding IsLanRelayMissingKey}">
+            <TextBlock Text="Access key missing" FontSize="16" FontWeight="SemiBold" Foreground="#F59E0B" />
+            <TextBlock Text="LAN clients are rejected until a key exists." FontSize="11"
+                       Classes="muted" TextWrapping="Wrap" />
+            <Button Classes="lh-btn-primary" Content="CREATE ACCESS KEY" MinHeight="36"
+                    Command="{Binding EnableLanRelayCommand}" HorizontalAlignment="Stretch" />
+          </StackPanel>
+
+          <!-- LAN relay ready -->
+          <StackPanel Spacing="6" IsVisible="{Binding IsLanRelayReady}">
+            <TextBlock Text="{Binding UserEndpointText}" FontSize="16" FontWeight="SemiBold"
+                       FontFamily="monospace" Foreground="{StaticResource LhAccent}" TextWrapping="Wrap" />
+            <TextBlock Text="{Binding IngressAccessKey, StringFormat='ACCESS KEY  {0}'}"
+                       FontSize="12" FontWeight="Bold" FontFamily="monospace"
+                       Foreground="{StaticResource LhTextPrimary}" TextWrapping="Wrap" />
+            <TextBlock Text="{Binding UserRelayHintText}" FontSize="10" FontFamily="monospace"
+                       Foreground="{StaticResource LhTextSecondary}" TextWrapping="Wrap" />
+            <StackPanel Orientation="Horizontal" Spacing="8">
+              <Button Classes="lh-btn" Content="COPY COMMAND" MinHeight="34"
+                      Click="OnCopyRelayCommandClick" />
+              <TextBlock Text="{Binding UserCopyFeedbackText}" FontSize="10" FontFamily="monospace"
+                         Foreground="#4ADE80" VerticalAlignment="Center" />
+            </StackPanel>
+            <Button Classes="lh-btn" Content="TURN OFF PC LINK" MinHeight="30"
+                    Command="{Binding DisableLanRelayCommand}" HorizontalAlignment="Stretch" />
+          </StackPanel>
+        </StackPanel>
+
+          <!-- Overlay: PC relay wants to pair -> show 3 numbers, only the one matching the PC pairs -->
+          <Border IsVisible="{Binding IsPairingPending}" Background="#2A1608"
+                  BorderBrush="#F59E0B" BorderThickness="1" CornerRadius="4" Padding="10,8">
+            <StackPanel Spacing="4" HorizontalAlignment="Center">
+              <TextBlock Text="PC WANTS TO PAIR" Classes="section" Foreground="#F59E0B" HorizontalAlignment="Center" />
+              <TextBlock Text="Which number does the PC app show?" FontSize="11" FontFamily="monospace"
+                         Foreground="{StaticResource LhTextSecondary}" HorizontalAlignment="Center" TextWrapping="Wrap" />
+              <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Center" Margin="0,4,0,2">
+                <Button Classes="lh-btn" Content="{Binding PairingOption1}" FontSize="24" FontWeight="Bold"
+                        FontFamily="monospace" MinWidth="78" MinHeight="52"
+                        Command="{Binding ChoosePairingOptionCommand}" CommandParameter="{Binding PairingOption1}" />
+                <Button Classes="lh-btn" Content="{Binding PairingOption2}" FontSize="24" FontWeight="Bold"
+                        FontFamily="monospace" MinWidth="78" MinHeight="52"
+                        Command="{Binding ChoosePairingOptionCommand}" CommandParameter="{Binding PairingOption2}" />
+                <Button Classes="lh-btn" Content="{Binding PairingOption3}" FontSize="24" FontWeight="Bold"
+                        FontFamily="monospace" MinWidth="78" MinHeight="52"
+                        Command="{Binding ChoosePairingOptionCommand}" CommandParameter="{Binding PairingOption3}" />
+              </StackPanel>
+              <TextBlock Text="Only the matching number pairs; a wrong pick cancels." FontSize="10" FontFamily="monospace"
+                         Foreground="{StaticResource LhTextSecondary}" HorizontalAlignment="Center" TextWrapping="Wrap" />
+              <TextBlock Text="{Binding PairingClientText}" FontSize="10" FontFamily="monospace"
+                         Foreground="{StaticResource LhTextMuted}" HorizontalAlignment="Center" TextWrapping="Wrap" />
+              <Button Classes="lh-btn" Content="CANCEL" MinHeight="30" HorizontalAlignment="Center" Margin="0,4,0,0"
+                      Command="{Binding DeclinePairingCommand}" />
+            </StackPanel>
+          </Border>
+        </Panel>
+      </Border>
+
+    </Grid>
+
+    <!-- Battery footer: auto-sleep status + manual stop/start of the background service -->
+    <StackPanel x:Name="FooterPanel" Grid.Row="2" Orientation="Horizontal" Spacing="10" HorizontalAlignment="Center">
+      <TextBlock Text="{Binding IdleStopShortLabel}" FontSize="10"
+                 Foreground="{StaticResource LhTextMuted}" VerticalAlignment="Center" />
+      <Button Classes="lh-btn" Content="STOP SERVICE" MinHeight="28"
+              Command="{Binding StopBackgroundServiceCommand}" IsVisible="{Binding IsServiceOnline}" />
+      <Button Classes="lh-btn-primary" Content="START SERVICE" MinHeight="28"
+              Command="{Binding StartBackgroundServiceCommand}" IsVisible="{Binding IsServiceStopped}" />
+    </StackPanel>
+  </Grid>
+</UserControl>

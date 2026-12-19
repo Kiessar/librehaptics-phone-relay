@@ -1,4 +1,6 @@
 using System.Collections.ObjectModel;
+using System.Net.NetworkInformation;
+using System.Security.Cryptography;
 using Avalonia.Media;
 using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
@@ -91,6 +93,56 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty] private int _selectedCombatClockIndex = 4; // 500 Hz
     [ObservableProperty] private string _settingsFeedbackText = string.Empty;
 
+    // --- Phone relay: user/developer view split + live link indicators ---
+    private DispatcherTimer? _relayPulseTimer;
+    private long _lastObservedPacketCount;
+    private DateTime _lastPacketUtc = DateTime.MinValue;
+    private int _cfgTrueGearPort = 18233;
+    private int _cfgUdpPort = 19800;
+
+    [ObservableProperty] private bool _isDeveloperView;
+    [ObservableProperty] private bool _isReceivingEvents;
+    [ObservableProperty] private string _eventLinkStatusText = "WAITING FOR PC";
+    [ObservableProperty] private IBrush _eventLinkBrush = UiPalette.StatusDisconnected;
+    [ObservableProperty] private string _lastEventText = "no events yet";
+    [ObservableProperty] private bool _isVestConnected;
+    [ObservableProperty] private string _vestLinkStatusText = "VEST NOT CONNECTED";
+    [ObservableProperty] private IBrush _vestLinkBrush = UiPalette.StatusDisconnected;
+    [ObservableProperty] private string _vestBatteryText = "Battery: --";
+    [ObservableProperty] private TrueGearDeviceViewModel? _primaryVest;
+    [ObservableProperty] private string _networkStatusText = "Network: unknown";
+    [ObservableProperty] private string _userEndpointText = "ws://<phone-ip>:18233";
+    [ObservableProperty] private string _userRelayHintText = "PC relay: python truegear_relay.py <this phone's IP>";
+    [ObservableProperty] private string _ingressBindAddress = "127.0.0.1";
+    [ObservableProperty] private bool _exposeIngressOnLan;
+    [ObservableProperty] private string _ingressAccessKey = string.Empty;
+    [ObservableProperty] private string _userCopyFeedbackText = string.Empty;
+    [ObservableProperty] private string _idleStopMinutesText = "10";
+    [ObservableProperty] private string _idleStopLabel = "Idle auto-stop: stop the background service after 10 min with no haptics input while the app is in the background. 0 = off.";
+    [ObservableProperty] private bool _isPairingPending;
+    [ObservableProperty] private string _pairingOption1 = string.Empty;
+    [ObservableProperty] private string _pairingOption2 = string.Empty;
+    [ObservableProperty] private string _pairingOption3 = string.Empty;
+    [ObservableProperty] private string _pairingClientText = string.Empty;
+    private string? _lastDtoAccessKey;
+
+    // --- UX round: at-a-glance headline (USER) + extra diagnostics (DEV) ---
+    private bool _serviceOnline;
+    private DateTime _lastServiceStatusUtc = DateTime.MinValue;
+    private bool _killSwitchEngaged;
+    private bool _trueGearReleased;
+    private DateTime _rateWindowUtc = DateTime.MinValue;
+    private DateTime _lastNetRefreshUtc = DateTime.MinValue;
+    private long _rateWindowPackets;
+
+    [ObservableProperty] private string _userHeadlineText = "Starting up…";
+    [ObservableProperty] private IBrush _userHeadlineBrush = UiPalette.StatusDisconnected;
+    [ObservableProperty] private string _userStatusHintText = string.Empty;
+    [ObservableProperty] private string _eventRateText = "0 evt/min";
+    [ObservableProperty] private string _pcLinkDebugText = "PC link: WAITING";
+    [ObservableProperty] private string _emulatorSummaryText = string.Empty;
+    [ObservableProperty] private string _debugFeedbackText = string.Empty;
+
     // --- Desktop behavior settings ---
     [ObservableProperty] private bool _minimizeToTrayOnClose = true;
     [ObservableProperty] private bool _startMinimized;
@@ -174,6 +226,25 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     public bool HasActiveGame => !string.IsNullOrWhiteSpace(ActiveGameId) && !string.Equals(ActiveGameId, "*", StringComparison.Ordinal);
 
+    public bool IsUserView => IsPhoneRelayBuild && !IsDeveloperView;
+    public bool IsPhoneRelayBuild => Capabilities.IsPhoneRelay;
+    public TestEventsViewModel Test { get; }
+    public bool IsMobilePlatform => !IsDesktopPlatform;
+    public string ViewModeBadgeText => IsDeveloperView ? "DEV VIEW" : "USER VIEW";
+    public string ExposeIngressLabel => $"Accept the PC relay on this WiFi (IPv4 + IPv6 dual-stack, TrueGear WS only, key required) · bind: {IngressBindAddress}";
+    public bool IsLanRelayReady => ExposeIngressOnLan && !string.IsNullOrWhiteSpace(IngressAccessKey);
+    public bool IsLanRelayOff => !ExposeIngressOnLan;
+    public bool IsLanRelayMissingKey => ExposeIngressOnLan && string.IsNullOrWhiteSpace(IngressAccessKey);
+    public bool IsServiceOnline => _serviceOnline;
+    public bool IsServiceStopped => !_serviceOnline;
+    public int ParsedIdleStopMinutes => int.TryParse(IdleStopMinutesText?.Trim(), out int m) ? Math.Clamp(m, 0, 1440) : -1;
+    public string IdleStopShortLabel => ParsedIdleStopMinutes switch
+    {
+        < 0 => string.Empty,
+        0 => "Idle auto-stop: OFF",
+        var m => $"Auto-sleep: {m} min idle"
+    };
+
     public string ActiveGameBadgeText
     {
         get
@@ -196,7 +267,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         KillSwitchActive ||
         InstalledDevices.Any(d => d.Kind is DeviceModuleKind.TrueGearBle or DeviceModuleKind.OwoUdp);
 
-    public string KillSwitchButtonText => KillSwitchActive ? "START" : "STOP";
+    public string KillSwitchButtonText => IsDeveloperView
+        ? (KillSwitchActive ? "START" : "STOP")
+        : (KillSwitchActive ? "RESUME" : "STOP HAPTICS");
 
     private static readonly IReadOnlyList<(DeviceModuleKind Kind, string Name, string Subtitle, string Badge, bool IsComingSoon)> AllDeviceCatalog =
     [
@@ -219,6 +292,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             () => { },
             err => ErrorBanner = err);
         RebuildAvailableDevices();
+        IsDeveloperView = true; // design-time preview shows the full console
+        UpdateNetworkStatus();
+        Test = new TestEventsViewModel(this);
     }
 
     public MainViewModel(
@@ -259,6 +335,359 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         _installer.UnknownSourcesRequired += NotifyUnknownSourcesRequired;
 
         RebuildAvailableDevices();
+
+        // Phone build (Standalone) opens in the simple USER view; desktop keeps the full DEV console.
+        // USER view is phone-relay only; desktop and Quest builds open in the upstream DEV console.
+        InitializeRelayMonitor(developerDefault: platformHost.Capabilities.IsDesktop || !platformHost.Capabilities.IsPhoneRelay);
+        Test = new TestEventsViewModel(this);
+    }
+
+    private void InitializeRelayMonitor(bool developerDefault)
+    {
+        IsDeveloperView = developerDefault;
+        _relayPulseTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
+        _relayPulseTimer.Tick += (_, _) => UpdateRelayIndicators();
+        _relayPulseTimer.Start();
+        UpdateNetworkStatus();
+    }
+
+    partial void OnIsDeveloperViewChanged(bool value)
+    {
+        OnPropertyChanged(nameof(IsUserView));
+        OnPropertyChanged(nameof(ViewModeBadgeText));
+        OnPropertyChanged(nameof(KillSwitchButtonText));
+        UpdateUserHeadline();
+    }
+
+    [RelayCommand]
+    private void ShowUserView() => IsDeveloperView = false;
+
+    [RelayCommand]
+    private void ShowDeveloperView() => IsDeveloperView = true;
+
+    partial void OnExposeIngressOnLanChanged(bool value)
+    {
+        if (_isLoadingConfig) return;
+        IngressBindAddress = value ? "0.0.0.0" : "127.0.0.1";
+        NotifyLanRelayStateChanged();
+        UpdateNetworkStatus();
+        UpdateUserHeadline();
+    }
+
+    partial void OnIngressBindAddressChanged(string value)
+    {
+        NotifyLanRelayStateChanged();
+        UpdateNetworkStatus();
+    }
+
+    partial void OnIngressAccessKeyChanged(string value)
+    {
+        NotifyLanRelayStateChanged();
+        UpdateNetworkStatus();
+        UpdateUserHeadline();
+    }
+
+    private void NotifyLanRelayStateChanged()
+    {
+        OnPropertyChanged(nameof(ExposeIngressLabel));
+        OnPropertyChanged(nameof(IsLanRelayReady));
+        OnPropertyChanged(nameof(IsLanRelayOff));
+        OnPropertyChanged(nameof(IsLanRelayMissingKey));
+    }
+
+    /// <summary>
+    /// One-tap secure opt-in for the USER view: turns the LAN relay on and, if needed, creates
+    /// a fresh access key before saving + reloading the runtime config.
+    /// </summary>
+    [RelayCommand]
+    private void EnableLanRelay()
+    {
+        if (string.IsNullOrWhiteSpace(IngressAccessKey))
+            IngressAccessKey = GenerateAccessKey();
+        ExposeIngressOnLan = true;
+        UpdateNetworkStatus();
+        UpdateUserHeadline();
+        SaveConfigAndReload();
+    }
+
+    [RelayCommand]
+    private void RegenerateAccessKey()
+    {
+        IngressAccessKey = GenerateAccessKey();
+        SettingsFeedbackText = "New access key generated — press SAVE & APPLY to activate it.";
+    }
+
+    private static string GenerateAccessKey() =>
+        Convert.ToHexString(RandomNumberGenerator.GetBytes(5)).ToLowerInvariant();
+
+    partial void OnIdleStopMinutesTextChanged(string value)
+    {
+        RebuildIdleStopSummary();
+    }
+
+    private void RebuildIdleStopSummary()
+    {
+        int m = ParsedIdleStopMinutes;
+        IdleStopLabel = m < 0
+            ? "Enter whole minutes (0 = never auto-stop)."
+            : m == 0
+                ? "Idle auto-stop OFF — the background service runs until you stop it."
+                : $"Idle auto-stop: stop the background service after {m} min with no haptics input while the app is in the background (0 = off). Reopen the app to restart it.";
+        OnPropertyChanged(nameof(IdleStopShortLabel));
+    }
+
+    /// <summary>Turn the WiFi relay off again: back to loopback-only and save.</summary>
+    [RelayCommand]
+    private void DisableLanRelay()
+    {
+        ExposeIngressOnLan = false;
+        UpdateNetworkStatus();
+        UpdateUserHeadline();
+        SaveConfigAndReload();
+    }
+
+    /// <summary>Immediately stop the Android background service (disconnects BLE, saves battery).</summary>
+    [RelayCommand]
+    private void StopBackgroundService()
+    {
+        if (_runtime == null) return;
+        _runtime.SendCommand(LoomIpcContract.ActionStopService);
+        DebugFeedbackText = "Stop requested — background service stops now";
+    }
+
+    /// <summary>Phone UI: one of the three pairing numbers was tapped; only the one matching the PC pairs.</summary>
+    [RelayCommand]
+    private void ChoosePairingOption(string? choice)
+    {
+        if (string.IsNullOrWhiteSpace(choice)) return;
+        _runtime?.SendCommand(LoomIpcContract.ActionPairingAccept, gameId: choice.Trim());
+    }
+
+    /// <summary>Phone UI: decline the PC pairing request.</summary>
+    [RelayCommand]
+    private void DeclinePairing()
+    {
+        _runtime?.SendCommand(LoomIpcContract.ActionPairingReject);
+    }
+
+    /// <summary>Restart the background service after a manual or idle auto-stop.</summary>
+    [RelayCommand]
+    private void StartBackgroundService()
+    {
+        if (_runtime == null) return;
+        // One startForegroundService() call carrying UI_ATTACHED: the service's OnCreate promotes
+        // it and OnStartCommand then marks the UI attached and broadcasts status. Avoids sending
+        // two start requests back to back for the same restart.
+        _runtime.SendCommand(LoomIpcContract.ActionUiAttached);
+        ServiceBadgeText = "STARTING...";
+        ServiceStatusBrush = UiPalette.StatusWarning;
+        DebugFeedbackText = "Start requested — background service starting";
+    }
+
+    /// <summary>Called every 250 ms: drives the "events received" pulse and last-event age on both views.</summary>
+    private void UpdateRelayIndicators()
+    {
+        if (_disposed) return;
+        DateTime now = DateTime.UtcNow;
+        // No status broadcast for 2.5 s while the UI is attached -> the service stopped/died.
+        if (_serviceOnline && _lastServiceStatusUtc != DateTime.MinValue &&
+            (now - _lastServiceStatusUtc).TotalSeconds > 2.5)
+        {
+            _serviceOnline = false;
+            ServiceBadgeText = "OFFLINE";
+            ServiceStatusBrush = UiPalette.StatusDisconnected;
+            OnPropertyChanged(nameof(IsServiceOnline));
+            OnPropertyChanged(nameof(IsServiceStopped));
+        }
+        bool receiving = _lastPacketUtc != DateTime.MinValue
+                         && (now - _lastPacketUtc).TotalMilliseconds < 1500;
+        if (IsReceivingEvents != receiving)
+        {
+            IsReceivingEvents = receiving;
+            EventLinkBrush = receiving ? UiPalette.StatusConnected : UiPalette.StatusDisconnected;
+            EventLinkStatusText = receiving
+                ? "RECEIVING EVENTS"
+                : (_lastPacketUtc == DateTime.MinValue ? "WAITING FOR PC" : "IDLE (NO EVENTS)");
+        }
+        LastEventText = _lastPacketUtc == DateTime.MinValue
+            ? "no events yet"
+            : $"last event {(now - _lastPacketUtc).TotalSeconds:0.0} s ago";
+
+        // Events-per-minute over a 3 s window (DEV diagnostics).
+        if (_rateWindowUtc == DateTime.MinValue)
+        {
+            _rateWindowUtc = now;
+            _rateWindowPackets = ReceivedPackets;
+        }
+        else if ((now - _rateWindowUtc).TotalSeconds >= 3.0)
+        {
+            double elapsed = (now - _rateWindowUtc).TotalSeconds;
+            double perMin = (ReceivedPackets - _rateWindowPackets) * 60.0 / elapsed;
+            EventRateText = perMin < 0.05 ? "0 evt/min" : $"{perMin:0.#} evt/min";
+            _rateWindowUtc = now;
+            _rateWindowPackets = ReceivedPackets;
+        }
+        if ((now - _lastNetRefreshUtc).TotalSeconds >= 3.0)
+        {
+            // Keep the LAN IP / relay line fresh when WiFi comes up or the address changes.
+            _lastNetRefreshUtc = now;
+            UpdateNetworkStatus();
+        }
+        PcLinkDebugText = $"PC link: {EventLinkStatusText} · {EventRateText} · {LastEventText}";
+        UpdateUserHeadline();
+    }
+
+    /// <summary>One glanceable sentence + next step for the simple USER view.</summary>
+    private void UpdateUserHeadline()
+    {
+        (string text, string hint, IBrush brush) = _killSwitchEngaged
+            ? ("Haptics stopped", "Kill switch is on — press RESUME in the top bar to allow output.", UiPalette.StatusWarning)
+            : !_serviceOnline
+                ? ("Engine offline", "The haptics engine is not running — open DEV view or check SETTINGS.", UiPalette.StatusDisconnected)
+                : IsPairingPending
+                    ? ("PC wants to pair — pick the matching number", "Tap the number in FROM YOUR PC that matches the code shown in the PC app. A wrong pick cancels.", UiPalette.StatusWarning)
+                    : _trueGearReleased
+                    ? ("Vest released to PC", "Phone auto-connect is OFF so the PC can connect to the vest directly over Bluetooth. Tap RECONNECT VEST to take it back.", UiPalette.StatusWarning)
+                    : IsReceivingEvents && IsVestConnected
+                    ? ("Live — haptics are going to the vest", "Events are arriving from the PC and the vest is connected.", UiPalette.StatusConnected)
+                    : IsReceivingEvents
+                        ? ("Events arriving — vest not connected", "Connect the vest with the button in the VEST card.", UiPalette.StatusWarning)
+                        : !IsLanRelayReady
+                            ? ("PC link is off", "Enable the PC link in FROM YOUR PC so this phone can receive the relay from your PC.", UiPalette.StatusWarning)
+                            : IsVestConnected
+                                ? ("Vest connected — waiting for the PC", "Start a game or mod on the PC and run the relay command shown in FROM YOUR PC.", UiPalette.StatusConnected)
+                                : ("Idle — nothing connected yet", "Connect the vest, then start the PC relay (or run TEST in DEV view).", UiPalette.StatusDisconnected);
+        UserHeadlineText = text;
+        UserStatusHintText = hint;
+        UserHeadlineBrush = brush;
+    }
+
+    private void UpdateNetworkStatus()
+    {
+        string bind = string.IsNullOrWhiteSpace(IngressBindAddress) ? "127.0.0.1" : IngressBindAddress.Trim();
+        bool lan = bind is "0.0.0.0" or "::";
+        bool keySet = !string.IsNullOrWhiteSpace(IngressAccessKey);
+        (string? ip, string iface) = GetLanEndpoint();
+        string? ip6 = GetLanIpv6Endpoint();
+        string ipText = ip is null
+            ? "no LAN IPv4 found (WiFi off?)"
+            : $"{ip}{(iface.Length > 0 ? $" ({iface})" : "")}";
+        string ip6Text = ip6 is null ? string.Empty : $" · IPv6 [{ip6}]";
+        if (lan && keySet)
+        {
+            NetworkStatusText =
+                $"LAN relay ON: {ipText}{ip6Text} · ws :{_cfgTrueGearPort} · bind {bind} (dual-stack) · access key required · UDP/bHaptics/OWO: loopback only";
+            UserEndpointText = ip is not null
+                ? $"ws://{ip}:{_cfgTrueGearPort}"
+                : ip6 is not null ? $"ws://[{ip6}]:{_cfgTrueGearPort}" : "ws://<phone-ip>:18233";
+            UserRelayHintText = $"Run on the PC: {BuildRelayCommandText(ip)}";
+        }
+        else if (lan)
+        {
+            NetworkStatusText =
+                $"LAN relay ON but NO access key: bind {bind} — every LAN client is rejected until a key exists (SETTINGS → NEW KEY) · IP: {ipText}{ip6Text}";
+            UserEndpointText = "LAN on, but no access key yet";
+            UserRelayHintText = "Tap CREATE KEY to generate one and restart the relay.";
+        }
+        else
+        {
+            NetworkStatusText =
+                $"PC link OFF (loopback {bind} only) — enable the LAN relay in SETTINGS or in the USER view · LAN IP: {ipText}{ip6Text}";
+            UserEndpointText = "PC link is off";
+            UserRelayHintText = "Enable it to accept haptics events from the PC relay on this WiFi. Protected by an access key.";
+        }
+    }
+
+    /// <summary>The exact command line to run on the PC (includes the access key when set).</summary>
+    public string BuildRelayCommandText(string? ip = null)
+    {
+        ip ??= GetLanEndpoint().Ip;
+        string keyPart = string.IsNullOrWhiteSpace(IngressAccessKey) ? string.Empty : $" --key {IngressAccessKey.Trim()}";
+        return $"python truegear_relay.py {ip ?? "<phone-ip>"}{keyPart}";
+    }
+
+    private string BuildEmulatorSummary()
+    {
+        return $"Emulators: TrueGear {(EnableTrueGearEmulator ? "ON" : "OFF")} ws :{_cfgTrueGearPort}" +
+               $" · UDP ABI :{_cfgUdpPort}" +
+               $" · bHaptics {(EnableBhapticsEmulator ? "ON" : "OFF")}" +
+               $" · OWO {(EnableOwoEmulator ? "ON" : "OFF")}" +
+               $" · CS2 GSI {(EnableCs2GsiBridge ? "ON" : "OFF")}" +
+               $" · LAN relay {(ExposeIngressOnLan ? (string.IsNullOrWhiteSpace(IngressAccessKey) ? "ON (NO KEY)" : "ON (key required)") : "OFF")} ({IngressBindAddress})";
+    }
+
+    /// <summary>Multi-line snapshot for copy/paste into a bug report (DEV -> DEBUG -> COPY DIAGNOSTICS).</summary>
+    public string BuildDiagnosticsText()
+    {
+        var sb = new System.Text.StringBuilder(640);
+        sb.AppendLine($"LibreHaptics Phone Relay {AppVersionText} · {PlatformBadgeText} · {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
+        sb.AppendLine($"Service: {ServiceBadgeText} · Kill switch: {(KillSwitchActive ? "ENGAGED" : "off")}");
+        sb.AppendLine($"Idle auto-stop: {(ParsedIdleStopMinutes < 0 ? "invalid input" : ParsedIdleStopMinutes == 0 ? "OFF" : ParsedIdleStopMinutes + " min")} (background service; phone build)");
+        sb.AppendLine($"LAN pairing: {(IsPairingPending ? $"PENDING options {PairingOption1} {PairingOption2} {PairingOption3} ({PairingClientText})" : "idle")}");
+        sb.AppendLine($"Clock: {ClockStatusText} · Voices: {ActiveVoices}");
+        sb.AppendLine(UdpStatusText);
+        sb.AppendLine(BleDiagnosticsText);
+        sb.AppendLine(NetworkStatusText);
+        sb.AppendLine(PcLinkDebugText);
+        sb.AppendLine($"Vest release to PC: {(_trueGearReleased ? "ON (auto-connect off)" : "off (phone auto-connect on)")}");
+        sb.AppendLine($"{VestLinkStatusText} · {VestBatteryText}");
+        sb.AppendLine(EmulatorSummaryText);
+        sb.AppendLine($"Safety: {SafetySummaryText} · Peak EMS Q: {PeakChargeUc:F2} µC");
+        sb.AppendLine(string.IsNullOrWhiteSpace(ErrorBanner) ? "Errors: (none)" : $"Errors: {ErrorBanner}");
+        foreach (var w in EmulatorPortWarnings) sb.AppendLine($"Port warning: {w}");
+        return sb.ToString().TrimEnd();
+    }
+
+    public void MarkDiagnosticsCopied() => DebugFeedbackText = $"Diagnostics copied {DateTime.Now:HH:mm:ss}";
+
+    private static (string? Ip, string Iface) GetLanEndpoint()
+    {
+        try
+        {
+            foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (ni.OperationalStatus != OperationalStatus.Up) continue;
+                if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+                foreach (var ua in ni.GetIPProperties().UnicastAddresses)
+                {
+                    if (ua.Address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork) continue;
+                    string s = ua.Address.ToString();
+                    if (s.StartsWith("169.254.", StringComparison.Ordinal)) continue;
+                    return (s, ni.Name);
+                }
+            }
+        }
+        catch
+        {
+            // network enumeration can throw on restricted Android builds; the UI just shows "no LAN IPv4"
+        }
+        return (null, string.Empty);
+    }
+
+    private static string? GetLanIpv6Endpoint()
+    {
+        try
+        {
+            string? linkLocal = null;
+            foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (ni.OperationalStatus != OperationalStatus.Up) continue;
+                if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+                foreach (var ua in ni.GetIPProperties().UnicastAddresses)
+                {
+                    if (ua.Address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetworkV6) continue;
+                    var a = ua.Address;
+                    if (System.Net.IPAddress.IsLoopback(a)) continue;
+                    if (a.IsIPv6LinkLocal) { linkLocal ??= a.ToString(); continue; }
+                    return a.ToString();
+                }
+            }
+            return linkLocal;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     partial void OnSelectedFilterIndexChanged(int value) => RebuildFilteredGames();
@@ -424,6 +853,15 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         EnableTrueGearEmulator = cfg.EnableTrueGearEmulator;
         EnableOwoEmulator = cfg.EnableOwoEmulator;
         EnableCs2GsiBridge = cfg.EnableCs2GsiBridge;
+        IngressBindAddress = string.IsNullOrWhiteSpace(cfg.IngressBindAddress) ? "127.0.0.1" : cfg.IngressBindAddress.Trim();
+        IngressAccessKey = cfg.IngressAccessKey ?? string.Empty;
+        ExposeIngressOnLan = IngressBindAddress is "0.0.0.0" or "::";
+        IdleStopMinutesText = Math.Clamp(cfg.IdleStopMinutes, 0, 1440).ToString();
+        RebuildIdleStopSummary();
+        _cfgTrueGearPort = cfg.VirtualTrueGearListenPort > 0 ? cfg.VirtualTrueGearListenPort : 18233;
+        _cfgUdpPort = cfg.LocalUdpEventPort > 0 ? cfg.LocalUdpEventPort : 19800;
+        UpdateNetworkStatus();
+        EmulatorSummaryText = BuildEmulatorSummary();
     }
 
     private static List<string> InferLegacyModules(PlayerConfig cfg)
@@ -441,7 +879,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     private DeviceModuleViewModel CreateModuleViewModel(DeviceModuleKind kind) => kind switch
     {
-        DeviceModuleKind.TrueGearBle => new TrueGearDeviceViewModel(RemoveDeviceModule, SaveConfigAndReload, SendCommandToRuntime, SaveTrueGearIntensityLive),
+        DeviceModuleKind.TrueGearBle => new TrueGearDeviceViewModel(RemoveDeviceModule, SaveConfigAndReload, SendCommandToRuntime, SaveTrueGearIntensityLive, Capabilities.IsPhoneRelay),
         DeviceModuleKind.BhapticsBle => new BhapticsDeviceViewModel(RemoveDeviceModule, SaveConfigAndReload, SendCommandToRuntime, SaveBhapticsIntensityLive),
         DeviceModuleKind.BhapticsTactosyBle => new BhapticsTactosyDeviceViewModel(RemoveDeviceModule, SaveConfigAndReload, SendCommandToRuntime, SaveBhapticsIntensityLive),
         DeviceModuleKind.OwoUdp => new OwoDeviceViewModel(RemoveDeviceModule, SaveConfigAndReload, SendCommandToRuntime),
@@ -454,9 +892,46 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         ClockFrequencyHz = dto.ClockFrequencyHz;
         ActiveGameId = string.IsNullOrWhiteSpace(dto.ActiveGameId) ? "*" : dto.ActiveGameId;
         ActiveVoices = dto.ActiveVoices;
+        if (dto.ReceivedPackets > _lastObservedPacketCount && dto.ReceivedPackets > 0)
+        {
+            _lastPacketUtc = DateTime.UtcNow; // fresh events from the PC -> "receiving" pulse
+        }
+        _lastObservedPacketCount = dto.ReceivedPackets;
         ReceivedPackets = dto.ReceivedPackets;
         PeakChargeUc = dto.PeakChargeUc;
         KillSwitchActive = dto.KillSwitchActive;
+        _serviceOnline = dto.EngineRunning;
+        _lastServiceStatusUtc = DateTime.UtcNow;
+        OnPropertyChanged(nameof(IsServiceOnline));
+        OnPropertyChanged(nameof(IsServiceStopped));
+
+        // LAN pairing prompt forwarded from the service (PC relay wants to pair -> code shown in USER view)
+        if (IsPairingPending != dto.PairingPending)
+        {
+            IsPairingPending = dto.PairingPending;
+            UpdateUserHeadline();
+        }
+        if (_trueGearReleased != dto.TrueGearReleased)
+        {
+            _trueGearReleased = dto.TrueGearReleased;
+            UpdateUserHeadline();
+        }
+        List<string> pairingOptions = dto.PairingPending ? (dto.PairingOptions ?? new List<string>()) : new List<string>();
+        PairingOption1 = pairingOptions.Count > 0 ? pairingOptions[0] : string.Empty;
+        PairingOption2 = pairingOptions.Count > 1 ? pairingOptions[1] : string.Empty;
+        PairingOption3 = pairingOptions.Count > 2 ? pairingOptions[2] : string.Empty;
+        PairingClientText = dto.PairingPending
+            ? (string.IsNullOrWhiteSpace(dto.PairingRemote) ? dto.PairingClient : $"{dto.PairingClient} · {dto.PairingRemote}")
+            : string.Empty;
+
+        // Access key exchanged by the pairing flow arrives via the status snapshot; follow it unless empty (manual edits stay untouched).
+        if (dto.IngressAccessKey is not null && !string.Equals(dto.IngressAccessKey, _lastDtoAccessKey, StringComparison.Ordinal))
+        {
+            _lastDtoAccessKey = dto.IngressAccessKey;
+            if (!string.Equals(IngressAccessKey, dto.IngressAccessKey, StringComparison.Ordinal))
+                IngressAccessKey = dto.IngressAccessKey;
+        }
+        _killSwitchEngaged = dto.KillSwitchActive;
 
         ClockStatusText = $"{dto.ClockMode} ({dto.ClockFrequencyHz} Hz)";
         ShmStatusText = dto.ShmReady
@@ -534,6 +1009,18 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         {
             device.ApplyServiceStatus(dto);
         }
+
+        // Phone relay USER view: reflect the TrueGear vest link directly from the device module.
+        var vest = InstalledDevices.OfType<TrueGearDeviceViewModel>().FirstOrDefault();
+        if (!ReferenceEquals(PrimaryVest, vest)) PrimaryVest = vest;
+        bool vestConnected = vest?.IsConnected == true;
+        if (IsVestConnected != vestConnected)
+        {
+            IsVestConnected = vestConnected;
+            VestLinkStatusText = vestConnected ? "VEST CONNECTED" : "VEST NOT CONNECTED";
+            VestLinkBrush = vestConnected ? UiPalette.StatusConnected : UiPalette.StatusDisconnected;
+        }
+        VestBatteryText = vest?.BatteryText ?? "Battery: --";
 
         AudioToHaptics.ApplyServiceStatus(dto);
 
@@ -621,7 +1108,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         _ = RefreshAvailablePacksAsync();
         IsAddDeviceOpen = false;
         SettingsFeedbackText = string.Empty;
-        SelectedWorkspaceTabIndex = 3; // SETTINGS tab
+        SelectedWorkspaceTabIndex = IsPhoneRelayBuild ? 4 : 3; // SETTINGS tab (phone has TEST at 3)
     }
 
     [RelayCommand]
@@ -909,6 +1396,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         cfg.EnableTrueGearEmulator = EnableTrueGearEmulator;
         cfg.EnableOwoEmulator = EnableOwoEmulator;
         cfg.EnableCs2GsiBridge = EnableCs2GsiBridge;
+        cfg.IngressBindAddress = ExposeIngressOnLan ? "0.0.0.0" : "127.0.0.1";
+        cfg.IngressAccessKey = IngressAccessKey?.Trim() ?? string.Empty;
+        cfg.IdleStopMinutes = ParsedIdleStopMinutes < 0 ? 10 : ParsedIdleStopMinutes;
+        IdleStopMinutesText = cfg.IdleStopMinutes.ToString();
+        EmulatorSummaryText = BuildEmulatorSummary();
 
         AudioToHaptics.WriteToConfig(cfg);
 
@@ -1765,6 +2257,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        _relayPulseTimer?.Stop();
         if (_installer != null)
         {
             _installer.ApkInstallCompleted -= OnApkInstallCompleted;

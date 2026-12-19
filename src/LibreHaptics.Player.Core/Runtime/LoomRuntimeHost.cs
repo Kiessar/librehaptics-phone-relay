@@ -1,3 +1,4 @@
+using System.Net;
 using System.Net.Sockets;
 using System.Numerics;
 using System.Text;
@@ -103,6 +104,10 @@ public sealed class LoomRuntimeHost : IDisposable
     private int _bhapticsEnabledState = -1;
     private int _owoIngressPort = -1;
     private int _trueGearPort = -1;
+    private string? _trueGearAccessKey = null;
+    private IPAddress? _udpBind;
+    private IPAddress? _bhapticsBind;
+    private IPAddress? _trueGearBind;
     private volatile int _lastAthPacketsPerSec;
     private volatile bool _debugLogPacketsToDisk;
     private volatile string _activeGameId = "*";
@@ -746,13 +751,29 @@ public sealed class LoomRuntimeHost : IDisposable
         }
     }
 
+    private static IPAddress ResolveIngressBindAddress(PlayerConfig cfg)
+    {
+        if (!IPAddress.TryParse(cfg.IngressBindAddress?.Trim(), out var ip))
+            return IPAddress.Loopback;
+        // Phone relay LAN exposure: any wildcard means all IPv4 interfaces. Discovery is IPv4
+        // broadcast only, so the ingress listener stays IPv4 (no dual-stack wildcard on Android).
+        if (ip.Equals(IPAddress.Any) || ip.Equals(IPAddress.IPv6Any))
+            return IPAddress.Any;
+        return ip;
+    }
+
     private void ApplyIngressServersLocked(PlayerConfig cfg, List<IDisposable> toDispose)
     {
         if (_engine == null) return;
         _emulatorWarnings.Clear();
+        // Phone relay security profile only (PlatformCapabilities.IsPhoneRelay -> PlayerConfig.PhoneRelayMode).
+        // Everywhere else the TrueGear emulator keeps the upstream loopback bind with no key gate.
+        bool phoneRelay = cfg.PhoneRelayMode;
+        IPAddress ingressBind = phoneRelay ? ResolveIngressBindAddress(cfg) : IPAddress.Loopback;
+        string? accessKey = phoneRelay ? (cfg.IngressAccessKey?.Trim() ?? string.Empty) : null;
 
-        // 1. UDP ABI ingress
-        if (_udpReceiver == null || _udpPort != cfg.LocalUdpEventPort)
+        // 1. UDP ABI ingress — loopback only (never exposed on the LAN; the LAN relay uses the keyed WS ingress)
+        if (_udpReceiver == null || _udpPort != cfg.LocalUdpEventPort || _udpBind != IPAddress.Loopback)
         {
             if (_udpReceiver != null)
             {
@@ -762,10 +783,11 @@ public sealed class LoomRuntimeHost : IDisposable
             _udpPort = -1;
             try
             {
-                _udpReceiver = new UdpEventReceiver(_engine, cfg.LocalUdpEventPort);
+                _udpReceiver = new UdpEventReceiver(_engine, cfg.LocalUdpEventPort, IPAddress.Loopback);
                 _udpReceiver.ActiveGameAnnounced += QueueActiveGameIdChange;
                 _udpReceiver.Start();
                 _udpPort = cfg.LocalUdpEventPort;
+                _udpBind = IPAddress.Loopback;
             }
             catch (SocketException ex) when (ex.SocketErrorCode == SocketError.AddressAlreadyInUse)
             {
@@ -826,7 +848,7 @@ public sealed class LoomRuntimeHost : IDisposable
             }
             _bhapticsEnabledState = 0;
         }
-        else if (_bhapticsServer == null || _bhapticsEnabledState != 1)
+        else if (_bhapticsServer == null || _bhapticsEnabledState != 1 || _bhapticsBind != IPAddress.Loopback)
         {
             if (_bhapticsServer != null)
             {
@@ -835,9 +857,10 @@ public sealed class LoomRuntimeHost : IDisposable
             }
             try
             {
-                _bhapticsServer = new VirtualBhapticsServer(_engine);
+                _bhapticsServer = new VirtualBhapticsServer(_engine, bindAddress: IPAddress.Loopback);
                 _bhapticsServer.Start();
                 _bhapticsEnabledState = 1;
+                _bhapticsBind = IPAddress.Loopback;
             }
             catch (SocketException ex) when (ex.SocketErrorCode == SocketError.AddressAlreadyInUse)
             {
@@ -915,24 +938,30 @@ public sealed class LoomRuntimeHost : IDisposable
             }
             _trueGearPort = -1;
         }
-        else if (_trueGearServer != null && _trueGearPort == cfg.VirtualTrueGearListenPort)
+        else if (_trueGearServer != null && _trueGearPort == cfg.VirtualTrueGearListenPort && _trueGearBind == ingressBind
+                 && string.Equals(_trueGearAccessKey, accessKey, StringComparison.Ordinal))
         {
             _trueGearServer.LoadEffAssetsFromDirectory(Path.Combine(cfg.PacksDirectory, "GeneralEffect"));
         }
         else
         {
+            // Dispose the old listener BEFORE rebinding: on a bind/key change (PC link on, or a
+            // pairing key exchange) the port is the same, and deferring disposal to toDispose
+            // made Start() fail with AddressAlreadyInUse -> no WS listener at all.
             if (_trueGearServer != null)
             {
-                toDispose.Add(_trueGearServer);
+                try { _trueGearServer.Dispose(); } catch { }
                 _trueGearServer = null;
             }
             _trueGearPort = -1;
             try
             {
-                _trueGearServer = new VirtualTrueGearServer(_engine, cfg.VirtualTrueGearListenPort);
+                _trueGearServer = new VirtualTrueGearServer(_engine, cfg.VirtualTrueGearListenPort, ingressBind, accessKey);
                 _trueGearServer.LoadEffAssetsFromDirectory(Path.Combine(cfg.PacksDirectory, "GeneralEffect"));
                 _trueGearServer.Start();
                 _trueGearPort = cfg.VirtualTrueGearListenPort;
+                _trueGearBind = ingressBind;
+                _trueGearAccessKey = accessKey;
             }
             catch (SocketException ex) when (ex.SocketErrorCode == SocketError.AddressAlreadyInUse)
             {

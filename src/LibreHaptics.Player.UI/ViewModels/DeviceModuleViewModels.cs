@@ -106,23 +106,40 @@ public sealed partial class TrueGearDeviceViewModel : DeviceModuleViewModel
     [ObservableProperty] private double _emsIntensityPct = 30;
     [ObservableProperty] private string _emsBandsText = "EMS L: --  ·  EMS R: --";
     [ObservableProperty] private bool _isScanning;
+    [ObservableProperty] private bool _isReleasedForPc;
 
-    public string ScanButtonText => IsScanning ? "SCANNING..." : "CONNECT BLE";
+    public bool SupportsPcRelease { get; }
+    public bool ShowReleaseButton => SupportsPcRelease && IsConnected;
+
+    public string ScanButtonText => IsScanning
+        ? "SCANNING..."
+        : (IsReleasedForPc ? "RECONNECT VEST" : "CONNECT BLE");
+
+    public string ScanHintText => IsReleasedForPc
+        ? "Released to PC: phone auto-connect is OFF. The PC can connect BLE directly; tap RECONNECT VEST to take it back."
+        : "Tap to pair over Bluetooth. Not found? Use the DEV view sidebar.";
 
     public override DeviceModuleKind Kind => DeviceModuleKind.TrueGearBle;
     public override string DisplayName => "TrueGear Vest";
     public override string Subtitle => "BLE Direct • 40 motors + 2 EMS";
 
     partial void OnIsScanningChanged(bool value) => OnPropertyChanged(nameof(ScanButtonText));
+    partial void OnIsReleasedForPcChanged(bool value)
+    {
+        OnPropertyChanged(nameof(ScanButtonText));
+        OnPropertyChanged(nameof(ScanHintText));
+    }
 
     public TrueGearDeviceViewModel(
         Action<DeviceModuleViewModel> requestRemove,
         Action requestConfigSave,
         Action<string, string?> sendRuntimeCommand,
-        Action? requestIntensitySave = null)
+        Action? requestIntensitySave = null,
+        bool supportsPcRelease = false)
         : base(requestRemove, requestConfigSave, sendRuntimeCommand)
     {
         _requestIntensitySave = requestIntensitySave ?? requestConfigSave;
+        SupportsPcRelease = supportsPcRelease;
     }
 
     partial void OnVestIntensityPctChanged(double value)
@@ -167,6 +184,7 @@ public sealed partial class TrueGearDeviceViewModel : DeviceModuleViewModel
         {
             VestIntensityPct = cfg.TrueGearVestIntensityPct;
             EmsIntensityPct = cfg.TrueGearEmsIntensityPct;
+            IsReleasedForPc = !cfg.TrueGearBleAutoConnect;
         }
         finally
         {
@@ -177,6 +195,7 @@ public sealed partial class TrueGearDeviceViewModel : DeviceModuleViewModel
     public override void WriteToConfig(PlayerConfig cfg)
     {
         cfg.TrueGearBleEnabled = true;
+        cfg.TrueGearBleAutoConnect = !IsReleasedForPc;
         cfg.TrueGearVestIntensityPct = (byte)Math.Clamp((int)Math.Round(VestIntensityPct), 0, 100);
         cfg.TrueGearEmsIntensityPct = (byte)Math.Clamp((int)Math.Round(EmsIntensityPct), 0, 100);
     }
@@ -184,6 +203,8 @@ public sealed partial class TrueGearDeviceViewModel : DeviceModuleViewModel
     public override void ApplyServiceStatus(LoomServiceStatusDto dto)
     {
         UpdateConnectionVisual(dto.TrueGearConnected, "Connected BLE");
+        if (dto.TrueGearReleased) IsReleasedForPc = true;
+        OnPropertyChanged(nameof(ShowReleaseButton));
         IsScanning = dto.TrueGearScanning;
         BatteryText = dto.TrueGearConnected && dto.TrueGearBatteryPct > 0
             ? $"Battery: {dto.TrueGearBatteryPct}%"
@@ -200,7 +221,21 @@ public sealed partial class TrueGearDeviceViewModel : DeviceModuleViewModel
     [RelayCommand]
     private void Connect()
     {
+        IsReleasedForPc = false;
+        RequestConfigSave();
         SendRuntimeCommand(LoomIpcContract.ActionScanTrueGearBle, null);
+    }
+
+    /// <summary>
+    /// Phone relay fork: disconnect the vest and disable phone auto-connect/reconnect so the
+    /// PC (TrueGear Player or LibreHaptics desktop) can connect to the vest over BLE directly.
+    /// </summary>
+    [RelayCommand]
+    private void ReleaseForPc()
+    {
+        IsReleasedForPc = true;
+        RequestConfigSave();
+        SendRuntimeCommand(LoomIpcContract.ActionDisconnectTrueGearBle, null);
     }
 
     [RelayCommand]

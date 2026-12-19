@@ -14,6 +14,9 @@ public static class LoomIpcContract
 
     // UI -> Runtime actions
     public const string ActionStartEngine = "org.librehaptics.action.START_ENGINE";
+    public const string ActionStopService = "org.librehaptics.action.STOP_SERVICE";
+    public const string ActionPairingAccept = "org.librehaptics.action.PAIRING_ACCEPT";
+    public const string ActionPairingReject = "org.librehaptics.action.PAIRING_REJECT";
     public const string ActionKillSwitch = "org.librehaptics.action.KILL_SWITCH";
     public const string ActionResetKillSwitch = "org.librehaptics.action.RESET_KILL_SWITCH";
     public const string ActionReloadConfig = "org.librehaptics.action.RELOAD_CONFIG";
@@ -24,6 +27,7 @@ public static class LoomIpcContract
     public const string ActionConnectTactosyRight = "org.librehaptics.action.CONNECT_TACTOSY_RIGHT";
     public const string ActionTestTactosyArms = "org.librehaptics.action.TEST_TACTOSY_ARMS";
     public const string ActionScanTrueGearBle = "org.librehaptics.action.SCAN_TRUEGEAR_BLE";
+    public const string ActionDisconnectTrueGearBle = "org.librehaptics.action.DISCONNECT_TRUEGEAR_BLE";
     public const string ActionUpdateTrueGearIntensity = "org.librehaptics.action.UPDATE_TRUEGEAR_INTENSITY";
     public const string ActionTestTrueGearVibro = "org.librehaptics.action.TEST_TRUEGEAR_VIBRO";
     public const string ActionTestTrueGearEms = "org.librehaptics.action.TEST_TRUEGEAR_EMS";
@@ -117,6 +121,17 @@ public sealed class LoomServiceStatusDto
     public bool SafetyAntiTetanusResting { get; set; }
     public string TrackedGameProcessName { get; set; } = string.Empty;
     public string GlobalHotkeyStatus { get; set; } = string.Empty;
+
+    // Phone relay: LAN pairing prompt (PC wants to pair -> phone shows 3 numbers, one matches the PC)
+    public bool PairingPending { get; set; }
+    public List<string> PairingOptions { get; set; } = new();
+    public string PairingClient { get; set; } = string.Empty;
+    public string PairingRemote { get; set; } = string.Empty;
+    /// <summary>True when the vest was released to the PC (phone auto-connect disabled).</summary>
+    public bool TrueGearReleased { get; set; }
+
+    /// <summary>Phone build only: current access key from config (null = not reported). Lets the UI follow a key exchanged by pairing.</summary>
+    public string? IngressAccessKey { get; set; }
     public long BleTotalWrites { get; set; }
     public long BleFailedWrites { get; set; }
     public long BleTimeoutWrites { get; set; }

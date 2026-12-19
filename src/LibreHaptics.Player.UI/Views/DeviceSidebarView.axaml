@@ -87,6 +87,12 @@
                             Command="{Binding ConnectCommand}"
                             IsVisible="{Binding IsNotConnected}"
                             HorizontalAlignment="Stretch" />
+                    <Button Classes="lh-btn"
+                            Content="RELEASE FOR PC"
+                            Command="{Binding ReleaseForPcCommand}"
+                            IsVisible="{Binding ShowReleaseButton}"
+                            ToolTip.Tip="Disconnect the vest and turn off phone auto-connect so the PC can connect BLE directly"
+                            HorizontalAlignment="Stretch" />
                     <Grid ColumnDefinitions="*,*" ColumnSpacing="8">
                       <Button Grid.Column="0" Classes="lh-btn" Content="TEST VIBRO" Command="{Binding TestVibroCommand}" HorizontalAlignment="Stretch" />
                       <Button Grid.Column="1" Classes="lh-btn" Content="TEST EMS L/R" Command="{Binding TestEmsCommand}" HorizontalAlignment="Stretch" />

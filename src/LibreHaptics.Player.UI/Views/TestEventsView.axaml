@@ -1,0 +1,139 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:vm="using:LibreHaptics.Player.UI.ViewModels"
+             x:Class="LibreHaptics.Player.UI.Views.TestEventsView"
+             x:DataType="vm:TestEventsViewModel">
+
+  <UserControl.Styles>
+    <Style Selector="ToggleButton.motor">
+      <Setter Property="Background" Value="#171717" />
+      <Setter Property="Foreground" Value="{StaticResource LhTextSecondary}" />
+      <Setter Property="BorderBrush" Value="#2E2E2E" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="4" />
+      <Setter Property="Padding" Value="0" />
+      <Setter Property="Width" Value="46" />
+      <Setter Property="Height" Value="32" />
+      <Setter Property="HorizontalAlignment" Value="Center" />
+      <Setter Property="HorizontalContentAlignment" Value="Center" />
+      <Setter Property="VerticalContentAlignment" Value="Center" />
+      <Setter Property="FontFamily" Value="monospace" />
+      <Setter Property="FontSize" Value="11" />
+    </Style>
+    <Style Selector="ToggleButton.motor:pointerover">
+      <Setter Property="BorderBrush" Value="{StaticResource LhAccent}" />
+    </Style>
+    <Style Selector="ToggleButton.motor:checked">
+      <Setter Property="Background" Value="{StaticResource LhAccent}" />
+      <Setter Property="Foreground" Value="#0B0B0B" />
+      <Setter Property="BorderBrush" Value="{StaticResource LhAccent}" />
+      <Setter Property="FontWeight" Value="Bold" />
+    </Style>
+  </UserControl.Styles>
+
+  <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+    <Grid x:Name="LayoutGrid" ColumnDefinitions="Auto,*" ColumnSpacing="14" Margin="12">
+
+      <!-- LEFT: motor picker (front 0..19 / back 100..119, 5x4 each) -->
+      <StackPanel x:Name="LeftPanel" Grid.Column="0" Spacing="6" Width="254">
+        <TextBlock Text="DIRECT MOTOR TEST" Classes="section" />
+        <TextBlock Text="Phone → engine → BLE → vest, no PC. Tap motors, then SEND SHAKE."
+                   Classes="muted" FontSize="11" TextWrapping="Wrap" />
+
+        <TextBlock Text="FRONT GRID · 0..19" FontSize="10" FontFamily="monospace"
+                   Foreground="{StaticResource LhTextMuted}" Margin="0,4,0,0" />
+        <ItemsControl ItemsSource="{Binding FrontMotors}">
+          <ItemsControl.ItemsPanel>
+            <ItemsPanelTemplate>
+              <WrapPanel Orientation="Horizontal" ItemWidth="50" />
+            </ItemsPanelTemplate>
+          </ItemsControl.ItemsPanel>
+          <ItemsControl.ItemTemplate>
+            <DataTemplate x:DataType="vm:TestMotorCell">
+              <ToggleButton Classes="motor" Content="{Binding Label}" IsChecked="{Binding IsSelected, Mode=TwoWay}" />
+            </DataTemplate>
+          </ItemsControl.ItemTemplate>
+        </ItemsControl>
+
+        <TextBlock Text="BACK GRID · 100..119" FontSize="10" FontFamily="monospace"
+                   Foreground="{StaticResource LhTextMuted}" Margin="0,4,0,0" />
+        <ItemsControl ItemsSource="{Binding BackMotors}">
+          <ItemsControl.ItemsPanel>
+            <ItemsPanelTemplate>
+              <WrapPanel Orientation="Horizontal" ItemWidth="50" />
+            </ItemsPanelTemplate>
+          </ItemsControl.ItemsPanel>
+          <ItemsControl.ItemTemplate>
+            <DataTemplate x:DataType="vm:TestMotorCell">
+              <ToggleButton Classes="motor" Content="{Binding Label}" IsChecked="{Binding IsSelected, Mode=TwoWay}" />
+            </DataTemplate>
+          </ItemsControl.ItemTemplate>
+        </ItemsControl>
+
+        <StackPanel Orientation="Horizontal" Spacing="6" Margin="0,4,0,0">
+          <Button Classes="lh-btn" Content="ALL 40" Command="{Binding SelectAllMotorsCommand}" />
+          <Button Classes="lh-btn" Content="CLEAR" Command="{Binding ClearMotorsCommand}" />
+        </StackPanel>
+      </StackPanel>
+
+      <!-- RIGHT: parameters, send buttons, raw JSON -->
+      <StackPanel x:Name="RightPanel" Grid.Column="1" Spacing="8">
+
+        <TextBlock Text="PARAMETERS" Classes="section" />
+
+        <Grid ColumnDefinitions="74,*,44" ColumnSpacing="8">
+          <TextBlock Grid.Column="0" Text="INTENSITY" Classes="fader-label" />
+          <Slider Grid.Column="1" Minimum="0" Maximum="150" TickFrequency="10" Value="{Binding Intensity}" />
+          <TextBlock Grid.Column="2" Text="{Binding Intensity, StringFormat='{}{0:F0}%'}" Classes="fader-value" />
+        </Grid>
+
+        <Grid ColumnDefinitions="74,*,54" ColumnSpacing="8">
+          <TextBlock Grid.Column="0" Text="DURATION" Classes="fader-label" />
+          <Slider Grid.Column="1" Minimum="50" Maximum="2000" TickFrequency="50" Value="{Binding DurationMs}" />
+          <TextBlock Grid.Column="2" Text="{Binding DurationMs, StringFormat='{}{0:F0} ms'}" Classes="fader-value" />
+        </Grid>
+
+        <Grid ColumnDefinitions="74,*" ColumnSpacing="8">
+          <TextBlock Grid.Column="0" Text="MODE" Classes="fader-label" VerticalAlignment="Center" />
+          <ComboBox Grid.Column="1" Classes="lh-combo" ItemsSource="{Binding IntensityModes}"
+                    SelectedIndex="{Binding ModeIndex, Mode=TwoWay}" HorizontalAlignment="Stretch" />
+        </Grid>
+
+        <TextBlock Text="TrueGear emulator at ws://127.0.0.1:18233 (127.0.0.1 = this phone). SEND requires the engine
+running and the TrueGear Emulator switch ON in SETTINGS."
+                   FontSize="10" FontFamily="monospace" Foreground="{StaticResource LhTextMuted}" TextWrapping="Wrap" />
+
+        <WrapPanel Orientation="Horizontal">
+          <Button Classes="lh-btn-primary" Content="SEND SHAKE" Margin="0,0,8,8"
+                  Command="{Binding SendShakeCommand}" />
+          <Button Classes="lh-btn" Content="EMS L/R SAFE TEST" Margin="0,0,8,8"
+                  Command="{Binding SendEmsTestCommand}" />
+          <Button Classes="lh-btn-danger" Content="STOP ALL" Margin="0,0,8,8"
+                  Command="{Binding StopAllCommand}" />
+        </WrapPanel>
+
+        <Border Classes="subcard">
+          <TextBlock Text="{Binding StatusText}" FontSize="11" FontFamily="monospace"
+                     Foreground="{StaticResource LhAccent}" TextWrapping="Wrap" />
+        </Border>
+
+        <Border Classes="subcard">
+          <StackPanel Spacing="6">
+            <TextBlock Text="RAW TRUEGEAR JSON (advanced)" Classes="section" />
+            <TextBox Classes="lh-input" Text="{Binding RawEffectJson, Mode=TwoWay}"
+                     AcceptsReturn="True" TextWrapping="Wrap" FontFamily="monospace" FontSize="11"
+                     MinHeight="110" MaxHeight="200"
+                     Watermark="EffectObject JSON, or a full {&quot;Method&quot;: ...} wire message" />
+            <StackPanel Orientation="Horizontal" Spacing="6">
+              <Button Classes="lh-btn" Content="SEND RAW" Command="{Binding SendRawCommand}" />
+              <Button Classes="lh-btn" Content="RESET EXAMPLE" Command="{Binding ResetRawCommand}" />
+            </StackPanel>
+            <TextBlock Text="A plain EffectObject is wrapped as play_effect_by_content (base64 Body); a full {Method: ...} message is sent verbatim. Electrical tracks go through the engine EMS limits."
+                       FontSize="10" Classes="muted" TextWrapping="Wrap" />
+          </StackPanel>
+        </Border>
+
+      </StackPanel>
+    </Grid>
+  </ScrollViewer>
+</UserControl>

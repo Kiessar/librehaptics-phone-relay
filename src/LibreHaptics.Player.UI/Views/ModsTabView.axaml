@@ -9,36 +9,37 @@
 
       <!-- Top Filter, Target Filter (PC), Sort & Search Bar -->
       <StackPanel DockPanel.Dock="Top" Spacing="8" Margin="0,0,0,12">
-        <Grid ColumnDefinitions="Auto,Auto,Auto,*,Auto" ColumnSpacing="8">
-          <ComboBox Grid.Column="0"
-                    Classes="lh-combo"
-                    MinWidth="112"
+        <WrapPanel Orientation="Horizontal" ItemSpacing="8" LineSpacing="8">
+          <ComboBox Classes="lh-combo"
+                    MinWidth="100"
                     ItemsSource="{Binding FilterOptions}"
                     SelectedIndex="{Binding SelectedFilterIndex}" />
 
-          <ComboBox Grid.Column="1"
+          <ComboBox
                     Classes="lh-combo"
                     MinWidth="96"
                     IsVisible="{Binding IsDesktopPlatform}"
                     ItemsSource="{Binding DesktopTargetFilterOptions}"
                     SelectedIndex="{Binding SelectedDesktopTargetFilterIndex}" />
 
-          <ComboBox Grid.Column="2"
+          <ComboBox
                     Classes="lh-combo"
                     MinWidth="104"
                     ItemsSource="{Binding SortOptions}"
                     SelectedIndex="{Binding SelectedSortIndex}" />
 
-          <TextBox Grid.Column="3"
+          <TextBox
                    Classes="lh-input"
+                   MinWidth="160"
+                   Width="200"
                    Watermark="Search games &amp; protocols..."
                    Text="{Binding SearchQuery}" />
 
-          <Button Grid.Column="4"
+          <Button
                   Classes="lh-btn-primary"
                   Command="{Binding RefreshCatalogCommand}"
                   Content="SYNC GITHUB" />
-        </Grid>
+        </WrapPanel>
 
         <Grid ColumnDefinitions="*,Auto">
           <TextBlock Grid.Column="0"

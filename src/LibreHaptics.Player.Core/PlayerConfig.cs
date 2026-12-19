@@ -28,9 +28,38 @@ public sealed class PlayerConfig
     public int DspCombatFrequencyHz { get; set; } = 500;
 
     public bool TrueGearBleEnabled { get; set; } = true;
+    /// <summary>
+    /// Phone relay fork: when false the phone will not auto-connect/reconnect the vest on start,
+    /// config reload, UI attach or idle reconnect. Used to release the vest so the PC can bind
+    /// it over BLE directly (release button sets this false and disconnects immediately).
+    /// </summary>
+    public bool TrueGearBleAutoConnect { get; set; } = true;
     public byte TrueGearVestIntensityPct { get; set; } = 80;
     public byte TrueGearEmsIntensityPct { get; set; } = 30;
     public int VirtualTrueGearListenPort { get; set; } = VirtualTrueGearServer.DefaultPort;
+
+    /// <summary>
+    /// Phone relay fork: enables the phone-build security profile (loopback-only ingress by
+    /// default, access-key gate on the TrueGear WS ingress, UDP ABI / bHaptics pinned to
+    /// loopback, idle auto-stop). Forced on by PlayerConfig.Load when the hosting build reports
+    /// <c>PlatformCapabilities.IsPhoneRelay</c>; false everywhere else (Quest standalone and
+    /// desktop keep the upstream behaviour).
+    /// </summary>
+    public bool PhoneRelayMode { get; set; } = false;
+
+    /// <summary>
+    /// Phone relay fork: bind address for the TrueGear WS ingress. Default "0.0.0.0" matches the
+    /// upstream standalone behaviour; the phone build's CreateDefault sets "127.0.0.1" and the
+    /// user opts into LAN exposure in SETTINGS. Non-loopback clients must present
+    /// <see cref="IngressAccessKey"/> when phone mode is active.
+    /// </summary>
+    public string IngressBindAddress { get; set; } = "0.0.0.0";
+
+    /// <summary>
+    /// Shared access key required from LAN (non-loopback) clients of the TrueGear WS ingress.
+    /// Empty = LAN clients are rejected; loopback clients (phone TEST view, local mods) are always allowed.
+    /// </summary>
+    public string IngressAccessKey { get; set; } = string.Empty;
 
     /// <summary>Installed hardware cards displayed in the left device sidebar.</summary>
     public List<string> InstalledDeviceModules { get; set; } = new() { "TrueGearBle" };
@@ -58,6 +87,13 @@ public sealed class PlayerConfig
 
     /// <summary>Optional async diagnostic JSONL packet logging to disk (off by default).</summary>
     public bool DebugLogPacketsToDisk { get; set; } = false;
+
+    /// <summary>
+    /// Phone relay battery saver: stop the Android background service when no haptic input
+    /// (WS/UDP/ATH packets or UI commands) has arrived for this many minutes while the app UI
+    /// is in the background. 0 disables the timeout. Ignored on desktop.
+    /// </summary>
+    public int IdleStopMinutes { get; set; } = 10;
 
     /// <summary>Persistent per-game target mod folder overrides (filesystem path or Android SAF content:// URI).</summary>
     public Dictionary<string, string> GameTargetFolders { get; set; } = new(StringComparer.OrdinalIgnoreCase);
@@ -123,6 +159,12 @@ public static class PlayerConfigStore
         if (capabilities != null)
         {
             cfg.GameCatalogUrl = capabilities.DefaultCatalogUrl;
+            if (capabilities.IsPhoneRelay)
+            {
+                // Phone relay build: secure-by-default profile (see PhoneRelayMode).
+                cfg.PhoneRelayMode = true;
+                cfg.IngressBindAddress = "127.0.0.1";
+            }
         }
         if (!string.IsNullOrWhiteSpace(defaultPacksDirectory))
         {
@@ -145,6 +187,11 @@ public static class PlayerConfigStore
             string json = File.ReadAllText(path);
             var cfg = JsonSerializer.Deserialize<PlayerConfig>(json, JsonOptions)
                       ?? CreateDefault(capabilities, defaultPacksDirectory);
+            if (capabilities?.IsPhoneRelay == true)
+            {
+                // Existing config files from older builds lack the flag: force it on for the phone build.
+                cfg.PhoneRelayMode = true;
+            }
 
             if (string.Equals(cfg.GameCatalogUrl?.Trim(), LegacyDefaultCatalogUrl, StringComparison.OrdinalIgnoreCase))
             {

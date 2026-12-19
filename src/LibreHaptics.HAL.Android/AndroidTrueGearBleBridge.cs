@@ -319,15 +319,38 @@ public sealed class AndroidTrueGearBleBridge : IHardwareBridge
         }
     }
 
-    public bool Initialize()
+    public bool Initialize() => Initialize(autoConnect: true);
+
+    public bool Initialize(bool autoConnect)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        if (TryConnectFromSystemBluetooth())
+        if (autoConnect)
         {
-            return true;
+            if (TryConnectFromSystemBluetooth())
+            {
+                return true;
+            }
+            StartScan(autoConnect: true);
         }
-        StartScan(autoConnect: true);
+        else
+        {
+            EnsureAdapter();
+        }
         return true;
+    }
+
+    /// <summary>
+    /// Drops the BLE link immediately (and any pending auto-connect scan) so another host — e.g.
+    /// TrueGear Player on a PC — can connect to the vest. Does not dispose the bridge.
+    /// </summary>
+    public void Disconnect()
+    {
+        StopScan();
+        lock (_scanLock)
+        {
+            _autoConnectOnScan = false;
+        }
+        Shutdown();
     }
 
     private bool ConnectToDevice(BluetoothDevice device)
@@ -1240,6 +1263,7 @@ public sealed class AndroidTrueGearBleBridge : IHardwareBridge
 
         if (notifyConnected)
         {
+            try { gatt?.RequestConnectionPriority(GattConnectionPriority.High); } catch { }
             SignalWriter();
             ConnectionStateChanged?.Invoke(true);
         }

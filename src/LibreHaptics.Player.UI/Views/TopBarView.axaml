@@ -5,10 +5,10 @@
              x:DataType="vm:MainViewModel">
 
   <Border Classes="panel" Padding="10,8">
-    <Grid ColumnDefinitions="Auto,*,Auto,Auto" ColumnSpacing="10">
+    <Grid x:Name="BarGrid" ColumnDefinitions="Auto,*,Auto,Auto" ColumnSpacing="10">
 
       <!-- Left: Branding + Platform Badge -->
-      <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+      <StackPanel x:Name="BrandHost" Grid.Column="0" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
         <StackPanel Spacing="1" VerticalAlignment="Center" Margin="4,0,0,0">
           <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
             <TextBlock Text="LIBREHAPTICS"
@@ -20,7 +20,8 @@
             <Border Background="{StaticResource LhAccent}"
                     CornerRadius="0"
                     Padding="6,2"
-                    VerticalAlignment="Center">
+                    VerticalAlignment="Center"
+                    IsVisible="{Binding IsDeveloperView}">
               <TextBlock Text="{Binding PlatformBadgeText}"
                          FontSize="10"
                          FontWeight="Bold"
@@ -37,25 +38,53 @@
                        FontFamily="monospace"
                        FontWeight="Bold"
                        Foreground="{StaticResource LhAccent}" />
+            <TextBlock Text="·"
+                       FontSize="9"
+                       FontFamily="monospace"
+                       Foreground="{StaticResource LhTextMuted}" />
+            <TextBlock Text="{Binding AppVersionText}"
+                       FontSize="9"
+                       FontFamily="monospace"
+                       Foreground="{StaticResource LhTextMuted}" />
           </StackPanel>
         </StackPanel>
       </StackPanel>
 
-      <!-- Right: Sharp Telemetry Strip (square LED) -->
-      <Border Grid.Column="2"
+      <!-- View mode switch: simple USER view / full DEV console -->
+      <StackPanel x:Name="ModeHost" Grid.Column="1" Orientation="Horizontal" Spacing="6"
+                  IsVisible="{Binding IsPhoneRelayBuild}"
+                  HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,8,0">
+        <Button Classes="lh-btn" Content="USER"
+                Classes.lh-btn-primary="{Binding IsUserView}"
+                Command="{Binding ShowUserViewCommand}" Padding="10,4" FontSize="10" />
+        <Button Classes="lh-btn" Content="DEV"
+                Classes.lh-btn-primary="{Binding IsDeveloperView}"
+                Command="{Binding ShowDeveloperViewCommand}" Padding="10,4" FontSize="10" />
+      </StackPanel>
+
+      <!-- Right: Sharp Telemetry Strip (square LED) - DEV view only -->
+      <Border x:Name="TelemetryHost" Grid.Column="2"
+              IsVisible="{Binding IsDeveloperView}"
               Background="{StaticResource LhBgCard}"
               BorderBrush="{StaticResource LhBorderSubtle}"
               BorderThickness="1"
               CornerRadius="0"
               Padding="10,6"
               VerticalAlignment="Center">
-        <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+        <WrapPanel Orientation="Horizontal" ItemSpacing="8" LineSpacing="2" VerticalAlignment="Center">
           <Rectangle Width="7" Height="7" Fill="{Binding ServiceStatusBrush}" VerticalAlignment="Center" />
           <TextBlock Text="{Binding ServiceBadgeText}"
                      FontSize="11"
                      FontFamily="monospace"
                      Foreground="{StaticResource LhTextSecondary}"
                      VerticalAlignment="Center" />
+          <TextBlock Text="|" Foreground="{StaticResource LhBorderStrong}" FontSize="11" />
+          <Rectangle Width="7" Height="7" Fill="{Binding EventLinkBrush}" IsVisible="{Binding IsPhoneRelayBuild}" VerticalAlignment="Center" />
+          <TextBlock Text="PC" IsVisible="{Binding IsPhoneRelayBuild}" FontSize="10" FontFamily="monospace"
+                     Foreground="{StaticResource LhTextMuted}" VerticalAlignment="Center" />
+          <Rectangle Width="7" Height="7" Fill="{Binding VestLinkBrush}" IsVisible="{Binding IsPhoneRelayBuild}" VerticalAlignment="Center" />
+          <TextBlock Text="VEST" IsVisible="{Binding IsPhoneRelayBuild}" FontSize="10" FontFamily="monospace"
+                     Foreground="{StaticResource LhTextMuted}" VerticalAlignment="Center" />
           <TextBlock Text="|"
                      IsVisible="{Binding HasActiveGame}"
                      Foreground="{StaticResource LhBorderStrong}"
@@ -78,16 +107,16 @@
                      FontFamily="monospace"
                      Foreground="{StaticResource LhTextMuted}"
                      VerticalAlignment="Center" />
-        </StackPanel>
+        </WrapPanel>
       </Border>
 
       <!-- Master Haptics Stop / Start Switch -->
-      <Button Grid.Column="3"
+      <Button x:Name="KillButton" Grid.Column="3"
               Classes="lh-btn-danger"
               Classes.lh-btn-start-resume="{Binding KillSwitchActive}"
               Content="{Binding KillSwitchButtonText}"
               Command="{Binding ToggleKillSwitchCommand}"
-              MinWidth="84"
+              MinWidth="104"
               VerticalAlignment="Center" />
 
     </Grid>

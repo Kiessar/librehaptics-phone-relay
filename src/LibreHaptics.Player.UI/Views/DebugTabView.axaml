@@ -5,6 +5,159 @@
              x:Class="LibreHaptics.Player.UI.Views.DebugTabView"
              x:DataType="vm:MainViewModel">
 
+  <Grid>
+  <!-- Phone-relay build: streamlined diagnostics (see USER => DEV => DEBUG). -->
+  <Panel IsVisible="{Binding IsPhoneRelayBuild}">
+  <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+    <StackPanel Spacing="10" Margin="12">
+
+      <!-- Diagnostics overview -->
+      <Grid x:Name="OverviewGrid" ColumnDefinitions="*,*" ColumnSpacing="10">
+        <!-- Left: IPC, engine & network -->
+        <Border x:Name="OverviewLeft" Grid.Column="0" Classes="card" Padding="10">
+          <StackPanel Spacing="5">
+            <TextBlock Text="IPC &amp; ENGINE" Classes="section" />
+            <TextBlock Text="{Binding ClockStatusText, StringFormat='Clock: {0}'}"
+                       FontSize="11" FontFamily="monospace" Foreground="{StaticResource LhTextPrimary}" />
+            <TextBlock Text="{Binding ActiveVoices, StringFormat='Active voices: {0}'}"
+                       FontSize="11" FontFamily="monospace" Foreground="{StaticResource LhTextSecondary}" />
+            <TextBlock Text="{Binding UdpStatusText}"
+                       FontSize="11" FontFamily="monospace" Foreground="{StaticResource LhTextSecondary}" TextWrapping="Wrap" />
+            <TextBlock Text="{Binding ShmStatusText}"
+                       IsVisible="{Binding ShowSharedMemoryStatus}"
+                       FontSize="11" FontFamily="monospace" Foreground="{StaticResource LhAccent}" TextWrapping="Wrap" />
+            <TextBlock Text="{Binding BleDiagnosticsText}"
+                       FontSize="11" FontFamily="monospace" Foreground="{StaticResource LhTextSecondary}" TextWrapping="Wrap" />
+            <TextBlock Text="{Binding NetworkStatusText}"
+                       FontSize="11" FontFamily="monospace" Foreground="{StaticResource LhAccent}" TextWrapping="Wrap" />
+            <TextBlock Text="{Binding PcLinkDebugText}"
+                       FontSize="11" FontFamily="monospace" Foreground="{StaticResource LhTextPrimary}" TextWrapping="Wrap" />
+            <TextBlock Text="{Binding EmulatorSummaryText}"
+                       FontSize="11" FontFamily="monospace" Foreground="{StaticResource LhTextSecondary}" TextWrapping="Wrap" />
+            <TextBlock Text="{Binding TrackedGameProcessText}"
+                       IsVisible="{Binding IsDesktopPlatform}"
+                       FontSize="11" FontFamily="monospace" Foreground="{StaticResource LhTextMuted}" TextWrapping="Wrap" />
+            <TextBlock Text="{Binding VestBatteryText, StringFormat='Vest: {0}'}"
+                       FontSize="11" FontFamily="monospace" Foreground="{StaticResource LhTextSecondary}" />
+          </StackPanel>
+        </Border>
+
+        <!-- Right: Safety & actions -->
+        <Border x:Name="OverviewRight" Grid.Column="1" Classes="card" Padding="10" VerticalAlignment="Top">
+          <StackPanel Spacing="6">
+            <TextBlock Text="SAFETY &amp; CONTROLS" Classes="section" />
+            <TextBlock Text="{Binding SafetySummaryText}"
+                       FontSize="11" FontFamily="monospace" Foreground="{StaticResource LhTextSecondary}" TextWrapping="Wrap" />
+            <TextBlock Text="{Binding PeakChargeUc, StringFormat='Peak EMS Q (est.): {0:F2} / 25.0 µC'}"
+                       FontSize="11" FontFamily="monospace" Foreground="{StaticResource LhAccent}" />
+            <TextBlock Text="{Binding GlobalHotkeyStatusText, StringFormat='Kill-Switch: {0}'}"
+                       IsVisible="{Binding IsDesktopPlatform}"
+                       FontSize="11" FontFamily="monospace" Foreground="{StaticResource LhTextMuted}" TextWrapping="Wrap" />
+            <WrapPanel Orientation="Horizontal" Margin="0,4,0,0">
+              <Button Classes="lh-btn-primary" Content="TEST PULSE" Margin="0,0,8,6"
+                      Command="{Binding SendTestPulseCommand}" />
+              <Button Classes="lh-btn" Content="CLEAR LOGS" Margin="0,0,8,6"
+                      Command="{Binding ClearPacketHistoryCommand}" />
+              <Button Classes="lh-btn" Content="COPY DIAGNOSTICS" Margin="0,0,8,6"
+                      Click="OnCopyDiagnosticsClick" />
+            </WrapPanel>
+            <TextBlock Text="{Binding DebugFeedbackText}"
+                       IsVisible="{Binding DebugFeedbackText, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
+                       FontSize="10" FontFamily="monospace" Foreground="{StaticResource LhSuccess}" TextWrapping="Wrap" />
+          </StackPanel>
+        </Border>
+      </Grid>
+
+      <!-- Emulator port conflict warnings -->
+      <Border Background="#241900"
+              BorderBrush="#B45309"
+              BorderThickness="1"
+              CornerRadius="0"
+              Padding="10,8"
+              IsVisible="{Binding HasEmulatorPortWarnings}">
+        <StackPanel Spacing="4">
+          <TextBlock Text="PORT CONFLICTS DETECTED"
+                     FontSize="10"
+                     FontFamily="monospace"
+                     FontWeight="Bold"
+                     Foreground="#FBBF24" />
+          <ItemsControl ItemsSource="{Binding EmulatorPortWarnings}">
+            <ItemsControl.ItemTemplate>
+              <DataTemplate x:DataType="x:String">
+                <TextBlock Text="{Binding}" FontSize="11" FontFamily="monospace" Foreground="#FDE68A" TextWrapping="Wrap" />
+              </DataTemplate>
+            </ItemsControl.ItemTemplate>
+          </ItemsControl>
+        </StackPanel>
+      </Border>
+
+      <!-- Live vest matrix + recent packet log stream -->
+      <Grid x:Name="LogsGrid" ColumnDefinitions="Auto,*" ColumnSpacing="10">
+        <Border x:Name="MatrixPanel" Grid.Column="0" Classes="card" Padding="10" VerticalAlignment="Top">
+          <StackPanel Spacing="6">
+            <TextBlock Text="LIVE MATRIX" Classes="section" HorizontalAlignment="Center" />
+            <controls:VestMatrixControl Width="204"
+                                        Height="150"
+                                        VestLevels="{Binding LiveVestLevels}" />
+            <TextBlock Text="{Binding ActiveVestChannelsText}"
+                       FontSize="10"
+                       FontFamily="monospace"
+                       Foreground="{StaticResource LhAccent}"
+                       HorizontalAlignment="Center" />
+            <TextBlock Text="{Binding ReceivedPackets, StringFormat='TOTAL: {0} PKT'}"
+                       FontSize="10"
+                       FontFamily="monospace"
+                       Foreground="{StaticResource LhTextMuted}"
+                       HorizontalAlignment="Center" />
+          </StackPanel>
+        </Border>
+
+        <Border x:Name="PacketsPanel" Grid.Column="1"
+                Background="#000000"
+                BorderBrush="{StaticResource LhBorderSubtle}"
+                BorderThickness="1"
+                CornerRadius="0"
+                Padding="10"
+                VerticalAlignment="Top">
+          <StackPanel Spacing="4">
+            <TextBlock Text="RECENT PACKETS (LAST 25)" Classes="section" />
+            <TextBlock Text="{Binding PacketHistoryFilePath, StringFormat='JSONL: {0}'}"
+                       FontSize="10"
+                       FontFamily="monospace"
+                       Foreground="{StaticResource LhTextMuted}"
+                       TextTrimming="CharacterEllipsis" />
+
+            <TextBlock Text="No packets received yet."
+                       Classes="muted"
+                       FontFamily="monospace"
+                       FontSize="11"
+                       IsVisible="{Binding HasNoPacketLogs}"
+                       Margin="0,8,0,0" />
+
+            <ItemsControl ItemsSource="{Binding RecentPacketLogs}"
+                          IsVisible="{Binding !HasNoPacketLogs}"
+                          Margin="0,4,0,0">
+              <ItemsControl.ItemTemplate>
+                <DataTemplate x:DataType="x:String">
+                  <TextBlock Text="{Binding}"
+                             FontSize="11"
+                             FontFamily="monospace"
+                             Foreground="{StaticResource LhTextSecondary}"
+                             Margin="0,2"
+                             TextWrapping="Wrap" />
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+          </StackPanel>
+        </Border>
+      </Grid>
+
+    </StackPanel>
+  </ScrollViewer>
+  </Panel>
+
+  <!-- Original upstream DEBUG tab (Quest and desktop builds: identical to upstream). -->
+  <Panel IsVisible="{Binding !IsPhoneRelayBuild}">
   <Border Padding="12">
     <DockPanel LastChildFill="True">
 
@@ -144,4 +297,7 @@
 
     </DockPanel>
   </Border>
+  </Panel>
+
+  </Grid>
 </UserControl>

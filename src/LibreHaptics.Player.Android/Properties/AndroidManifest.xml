@@ -1,0 +1,86 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+          xmlns:tools="http://schemas.android.com/tools"
+          package="org.librehaptics.player.phone">
+
+  <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="34" />
+
+  <!-- Sieć dla OWO UDP, DIY ESP32 oraz lokalnych bramek Ingress (127.0.0.1) -->
+  <uses-permission android:name="android.permission.INTERNET" />
+  <uses-permission android:name="android.permission.WAKE_LOCK" />
+  <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+  <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+
+  <!-- Bluetooth LE dla Android 12-14 (Meta Horizon OS) -->
+  <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
+  <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
+  <uses-permission android:name="android.permission.BLUETOOTH_SCAN"
+                   android:usesPermissionFlags="neverForLocation" />
+  <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+  <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" android:maxSdkVersion="30" />
+
+  <!-- Audio-to-Haptics (wewnętrzny dźwięk systemowy Android 14 via AudioPlaybackCapture + MediaProjection) -->
+  <uses-permission android:name="android.permission.RECORD_AUDIO" />
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+
+  <!-- Instalator gier, modów i pakietów APK z GitHuba -->
+  <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+  <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES" />
+  <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" tools:ignore="ScopedStorage" />
+  <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" tools:ignore="QueryAllPackagesPermission" />
+
+  <!-- Ochrona procesu usługowego (ForegroundService + Powiadomienia + Battery Optimization) -->
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+  <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+  <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+
+  <!-- Opcjonalny dostęp do paczek .lhfxpack w /sdcard/LibreHaptics/packs/ -->
+  <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+
+  <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
+
+  <application android:label="LibreHaptics Phone Relay"
+               android:icon="@mipmap/ic_launcher"
+               android:roundIcon="@mipmap/ic_launcher_round"
+               android:allowBackup="false"
+               android:supportsRtl="true">
+
+    <!-- Proces główny: lekki panel konfiguracji 2D Avalonia UI (oryginalny układ poziomy 16:9 z Meta Horizon OS;
+         w forku telefonu orientacja odblokowana - układ pozostaje projektowany pod szeroki ekran) -->
+    <activity android:name="org.librehaptics.player.android.MainActivity"
+              android:theme="@style/Theme.AppCompat.NoActionBar"
+              android:exported="true"
+              android:launchMode="singleTop"
+              android:resizeableActivity="true"
+              android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|density|keyboardHidden">
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN" />
+        <category android:name="android.intent.category.LAUNCHER" />
+      </intent-filter>
+    </activity>
+
+    <!-- Proces usługowy (:loom_service): silnik Loom.Lite + Ingress.Lite + HAL BEZ Avalonia/Skia (nieeksportowany dla startService) -->
+    <service android:name="org.librehaptics.player.android.LoomForegroundService"
+             android:process=":loom_service"
+             android:enabled="true"
+             android:exported="false"
+             android:stopWithTask="false"
+             android:foregroundServiceType="connectedDevice|mediaProjection|specialUse">
+      <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="haptics_udp_dsp_engine" />
+    </service>
+
+    <!-- Publiczny punkt wiązania (BindService only) dla modów VR — współdzieli proces :loom_service -->
+    <service android:name="org.librehaptics.player.android.LoomBindService"
+             android:process=":loom_service"
+             android:enabled="true"
+             android:exported="true">
+      <intent-filter>
+        <action android:name="org.librehaptics.player.quest.BIND_LOOM_SERVICE" />
+      </intent-filter>
+    </service>
+
+  </application>
+</manifest>

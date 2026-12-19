@@ -8,13 +8,13 @@
     <DockPanel LastChildFill="True">
 
       <!-- Sticky Top Action Header -->
-      <Grid DockPanel.Dock="Top" ColumnDefinitions="*,Auto,Auto,Auto" ColumnSpacing="10" Margin="0,0,0,12">
-        <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+      <Grid x:Name="HeaderGrid" DockPanel.Dock="Top" ColumnDefinitions="*,Auto,Auto,Auto" ColumnSpacing="10" Margin="0,0,0,12">
+        <StackPanel x:Name="HeaderTitle" Grid.Column="0" Spacing="2" VerticalAlignment="Center">
           <TextBlock Text="SETTINGS" Classes="title" />
           <TextBlock Text="Repository, safety limits, mixer, desktop &amp; runtime" Classes="muted" />
         </StackPanel>
 
-        <Button Grid.Column="1"
+        <Button x:Name="SupportButton" Grid.Column="1"
                 Classes="lh-btn-warning"
                 Command="{Binding OpenSupportLinkCommand}"
                 VerticalAlignment="Center"
@@ -32,8 +32,8 @@
           </StackPanel>
         </Button>
 
-        <Button Grid.Column="2" Classes="lh-btn" Content="REVERT" Command="{Binding RevertSettingsCommand}" VerticalAlignment="Center" />
-        <Button Grid.Column="3" Classes="lh-btn-primary" Content="SAVE &amp; APPLY" Command="{Binding SaveSettingsCommand}" VerticalAlignment="Center" />
+        <Button x:Name="RevertButton" Grid.Column="2" Classes="lh-btn" Content="REVERT" Command="{Binding RevertSettingsCommand}" VerticalAlignment="Center" />
+        <Button x:Name="SaveButton" Grid.Column="3" Classes="lh-btn-primary" Content="SAVE &amp; APPLY" Command="{Binding SaveSettingsCommand}" VerticalAlignment="Center" />
       </Grid>
 
       <!-- Feedback Banner -->
@@ -53,6 +53,49 @@
 
       <ScrollViewer VerticalScrollBarVisibility="Auto">
         <StackPanel Spacing="12">
+
+          <!-- Phone relay network (Android phone build) -->
+          <Border Classes="card" IsVisible="{Binding IsPhoneRelayBuild}">
+            <StackPanel Spacing="8">
+              <TextBlock Text="PHONE RELAY NETWORK" Classes="section" />
+              <TextBlock Text="{Binding NetworkStatusText}"
+                         FontSize="11"
+                         FontFamily="monospace"
+                         Foreground="{StaticResource LhAccent}"
+                         TextWrapping="Wrap" />
+              <CheckBox Content="{Binding ExposeIngressLabel}"
+                        IsChecked="{Binding ExposeIngressOnLan}"
+                        Foreground="{StaticResource LhTextPrimary}" />
+              <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                <StackPanel Grid.Column="0" Spacing="4">
+                  <TextBlock Text="ACCESS KEY (required from LAN clients)"
+                             FontSize="10" FontFamily="monospace"
+                             Foreground="{StaticResource LhTextMuted}" />
+                  <TextBox Classes="lh-input"
+                           Text="{Binding IngressAccessKey, Mode=TwoWay}"
+                           FontFamily="monospace" FontSize="12"
+                           Watermark="no key yet — CREATE KEY / NEW KEY" />
+                </StackPanel>
+                <Button Grid.Column="1" Classes="lh-btn" Content="NEW KEY"
+                        VerticalAlignment="Bottom" MinHeight="34"
+                        Command="{Binding RegenerateAccessKeyCommand}" />
+              </Grid>
+              <TextBlock Text="No key set — LAN clients are rejected until one exists."
+                         IsVisible="{Binding IsLanRelayMissingKey}"
+                         FontSize="11" FontFamily="monospace" Foreground="#F59E0B" TextWrapping="Wrap" />
+              <WrapPanel Orientation="Horizontal">
+                <TextBlock Text="IDLE AUTO-STOP (MIN, 0 = OFF)" FontSize="10" FontFamily="monospace"
+                           Foreground="{StaticResource LhTextMuted}" VerticalAlignment="Center" Margin="0,0,10,4" />
+                <TextBox Classes="lh-input" Width="64" Text="{Binding IdleStopMinutesText, Mode=TwoWay}"
+                         FontFamily="monospace" FontSize="12" Margin="0,0,0,4" />
+              </WrapPanel>
+              <TextBlock Text="{Binding IdleStopLabel}" Classes="muted" FontSize="11" TextWrapping="Wrap" />
+              <TextBlock Text="While the PC link is on, this phone broadcasts a discovery beacon (UDP 19877) and listens for pairing requests (TCP 18234) so the PC relay app (web UI on http://127.0.0.1:18290) finds it without an IP. Asking to pair shows a 2-digit code here; ACCEPT exchanges a fresh shared key (Diffie-Hellman) and uses it automatically on both sides. Only the TrueGear WS port (:18233) accepts haptics on WiFi and it requires that key (X-LH-Key header or ?key=). UDP ABI, bHaptics, OWO and CS2 GSI stay loopback-only. Press SAVE &amp; APPLY to rebind/apply."
+                         Classes="muted"
+                         FontSize="11"
+                         TextWrapping="Wrap" />
+            </StackPanel>
+          </Border>
 
           <!-- Desktop & Tray Settings (PC only) -->
           <Border Classes="card" IsVisible="{Binding ShowDesktopSettings}">

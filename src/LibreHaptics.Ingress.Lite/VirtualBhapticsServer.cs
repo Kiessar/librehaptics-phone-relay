@@ -35,6 +35,7 @@ public sealed class VirtualBhapticsServer : IDisposable
 
     private readonly LoomLiteEngine _engine;
     private readonly int _primaryPort;
+    private readonly IPAddress _bindAddress;
     private readonly int _secondaryPort;
     private readonly int? _legacyPort;
     private readonly ConcurrentDictionary<string, LhfxAsset> _registeredEffects = new(StringComparer.OrdinalIgnoreCase);
@@ -59,12 +60,14 @@ public sealed class VirtualBhapticsServer : IDisposable
         LoomLiteEngine engine,
         int primaryPort = DefaultPrimaryPort,
         int secondaryPort = DefaultSecondaryPort,
-        int? legacyPort = DefaultLegacyPort)
+        int? legacyPort = DefaultLegacyPort,
+        IPAddress? bindAddress = null)
     {
         _engine = engine ?? throw new ArgumentNullException(nameof(engine));
         _primaryPort = primaryPort;
         _secondaryPort = secondaryPort;
         _legacyPort = legacyPort;
+        _bindAddress = bindAddress ?? IPAddress.Loopback;
     }
 
     public void Start()
@@ -116,9 +119,9 @@ public sealed class VirtualBhapticsServer : IDisposable
         }
     }
 
-    private static TcpListener CreateAndStartListener(int port)
+    private TcpListener CreateAndStartListener(int port)
     {
-        var listener = new TcpListener(IPAddress.Loopback, port);
+        var listener = new TcpListener(_bindAddress, port);
         listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
         listener.Start();
         return listener;
