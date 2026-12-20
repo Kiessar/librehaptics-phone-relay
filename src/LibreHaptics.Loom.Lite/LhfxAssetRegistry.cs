@@ -64,6 +64,7 @@ public sealed class LhfxAssetRegistry
         public required float SustainLevel;
         public required float ReleaseMs;
         public required EnvelopeCurveType CurveType;
+        public required EnvelopeCurveType AttackCurveType;
         public required float BaseIntensity;
         public required float BaseSharpness;
         public required float BaseFreqHz;
@@ -650,7 +651,8 @@ public sealed class LhfxAssetRegistry
                 scaledDecayMs,
                 cLayer.SustainLevel,
                 scaledReleaseMs,
-                cLayer.CurveType);
+                cLayer.CurveType,
+                cLayer.AttackCurveType);
 
             results.Add(new LhfxScheduledFrame(packet, emsOverride, startDelayMs, envOverride));
         }
@@ -740,6 +742,9 @@ public sealed class LhfxAssetRegistry
                 SustainLevel = Math.Clamp(layer.Envelope.SustainLevel, 0f, 1f),
                 ReleaseMs = Math.Max(0f, layer.Envelope.ReleaseMs),
                 CurveType = EnvelopeCalculator.ParseCurveType(layer.Envelope.CurveType),
+                AttackCurveType = string.IsNullOrWhiteSpace(layer.Envelope.AttackCurveType)
+                    ? EnvelopeCalculator.ParseCurveType(layer.Envelope.CurveType)
+                    : EnvelopeCalculator.ParseCurveType(layer.Envelope.AttackCurveType),
                 BaseIntensity = baseIntensity,
                 BaseSharpness = baseSharpness,
                 BaseFreqHz = baseFreq,

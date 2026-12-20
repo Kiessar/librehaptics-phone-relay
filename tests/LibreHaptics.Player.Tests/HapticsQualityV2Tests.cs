@@ -56,6 +56,63 @@ public sealed class HapticsQualityV2Tests
     }
 
     [Fact]
+    public void EnvelopeCalculator_ExponentialRise_IsMirrorOfDecayAndParsesFromAsset()
+    {
+        // ExponentialRise progress = (exp(3u) - 1) / (exp(3) - 1): slow start, steep finish.
+        // Attack 100 ms: u = 0.25 -> ~0.0585, 0.50 -> ~0.1824, 0.75 -> ~0.4447, 1.00 -> 1.0
+        const float attackMs = 100f;
+        float a00 = EnvelopeCalculator.CalculateAdsrGain(0f, attackMs, 1f, 1f, 0f, EnvelopeCurveType.ExponentialRise);
+        float a25 = EnvelopeCalculator.CalculateAdsrGain(25f, attackMs, 1f, 1f, 0f, EnvelopeCurveType.ExponentialRise);
+        float a50 = EnvelopeCalculator.CalculateAdsrGain(50f, attackMs, 1f, 1f, 0f, EnvelopeCurveType.ExponentialRise);
+        float a75 = EnvelopeCalculator.CalculateAdsrGain(75f, attackMs, 1f, 1f, 0f, EnvelopeCurveType.ExponentialRise);
+        float a100 = EnvelopeCalculator.CalculateAdsrGain(100f, attackMs, 1f, 1f, 0f, EnvelopeCurveType.ExponentialRise);
+
+        Assert.Equal(0.0f, a00, 3);
+        Assert.InRange(a25, 0.053f, 0.064f);
+        Assert.InRange(a50, 0.177f, 0.188f);
+        Assert.InRange(a75, 0.439f, 0.450f);
+        Assert.Equal(1.0f, a100, 3);
+        // Upward-convex: strictly increasing and successive gains grow
+        Assert.True(a00 < a25 && a25 < a50 && a50 < a75 && a75 < a100);
+        Assert.True((a25 - a00) < (a50 - a25) && (a50 - a25) < (a75 - a50));
+
+        // Decay with sustain 0 falls slowly first, then abruptly (mirror of convex decay tail)
+        float d25 = EnvelopeCalculator.CalculateAdsrGain(25f, 0f, 100f, 0f, 0f, EnvelopeCurveType.ExponentialRise);
+        float d50 = EnvelopeCalculator.CalculateAdsrGain(50f, 0f, 100f, 0f, 0f, EnvelopeCurveType.ExponentialRise);
+        float d100 = EnvelopeCalculator.CalculateAdsrGain(100f, 0f, 100f, 0f, 0f, EnvelopeCurveType.ExponentialRise);
+        Assert.InRange(d25, 0.935f, 0.947f);
+        Assert.InRange(d50, 0.812f, 0.823f);
+        Assert.Equal(0.0f, d100, 3);
+
+        // The .lhfx string round-trips through the parser (unknown names still fall back to decay)
+        Assert.Equal(EnvelopeCurveType.ExponentialRise, EnvelopeCalculator.ParseCurveType("exponential_rise"));
+        Assert.Equal(EnvelopeCurveType.ExponentialDecay, EnvelopeCalculator.ParseCurveType("exponential_decay"));
+        Assert.Equal(EnvelopeCurveType.ExponentialDecay, EnvelopeCalculator.ParseCurveType("nonsense"));
+    }
+
+    [Fact]
+    public void EnvelopeCalculator_AttackCurveIsIndependentFromFallCurve()
+    {
+        // linear rise + exponential decay fall
+        float rise25 = EnvelopeCalculator.CalculateAdsrGain(25f, 100f, 100f, 0f, 0f, EnvelopeCurveType.ExponentialDecay, EnvelopeCurveType.Linear);
+        float rise50 = EnvelopeCalculator.CalculateAdsrGain(50f, 100f, 100f, 0f, 0f, EnvelopeCurveType.ExponentialDecay, EnvelopeCurveType.Linear);
+        Assert.Equal(0.25f, rise25, 3);
+        Assert.Equal(0.50f, rise50, 3);
+
+        // fall still follows curve_type (exponential decay), not the attack curve
+        float fall50 = EnvelopeCalculator.CalculateAdsrGain(150f, 100f, 100f, 0f, 0f, EnvelopeCurveType.ExponentialDecay, EnvelopeCurveType.Linear);
+        Assert.InRange(fall50, 0.177f, 0.187f);
+
+        // exponential_rise attack + exponential_decay fall: rise is convex, fall is the punch
+        float swell25 = EnvelopeCalculator.CalculateAdsrGain(25f, 100f, 100f, 0f, 0f, EnvelopeCurveType.ExponentialDecay, EnvelopeCurveType.ExponentialRise);
+        Assert.InRange(swell25, 0.053f, 0.064f);
+
+        // omitted attack curve keeps the old single-curve behaviour
+        float same = EnvelopeCalculator.CalculateAdsrGain(25f, 100f, 100f, 0f, 0f, EnvelopeCurveType.Linear);
+        Assert.Equal(rise25, same, 5);
+    }
+
+    [Fact]
     public void LoomMixer_KneeSoftClip_IsLinearBelowKneeC1ContinuousAndSaturates()
     {
         Assert.Equal(0f, LoomMixer.SoftClip(-0.5f));

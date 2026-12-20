@@ -48,7 +48,8 @@ public readonly record struct VoiceEnvelopeOverride(
     float DecayMs,
     float SustainLevel,
     float ReleaseMs,
-    EnvelopeCurveType CurveType);
+    EnvelopeCurveType CurveType,
+    EnvelopeCurveType AttackCurveType = EnvelopeCurveType.ExponentialDecay);
 
 /// <summary>
 /// Główny lekki silnik kompozytora haptycznego Loom Lite (DSP Pipeline:
@@ -74,6 +75,7 @@ public sealed class LoomLiteEngine : IDisposable
         public float SustainLevel;
         public float ReleaseMs;
         public EnvelopeCurveType CurveType;
+        public EnvelopeCurveType AttackCurveType;
         public bool IsSustained;
         public uint VoiceSeed;
         public EmsFrameParameters? EmsOverride;
@@ -1013,7 +1015,8 @@ public sealed class LoomLiteEngine : IDisposable
                             voice.DecayMs,
                             voice.SustainLevel,
                             voice.ReleaseMs,
-                            voice.CurveType);
+                            voice.CurveType,
+                            voice.AttackCurveType);
 
                         float effectiveEnergy = Mixer.ComputeEffectiveEnergy(
                             voice.Packet.bus_id,
@@ -1903,6 +1906,7 @@ public sealed class LoomLiteEngine : IDisposable
         float sustainLevel;
         float release;
         EnvelopeCurveType curveType;
+        EnvelopeCurveType attackCurveType;
 
         if (envelopeOverride is { } env)
         {
@@ -1911,6 +1915,7 @@ public sealed class LoomLiteEngine : IDisposable
             sustainLevel = float.IsFinite(env.SustainLevel) ? Math.Clamp(env.SustainLevel, 0f, 1f) : 0f;
             release = float.IsFinite(env.ReleaseMs) ? Math.Clamp(env.ReleaseMs, 0f, 10_000f) : 0f;
             curveType = env.CurveType;
+            attackCurveType = env.AttackCurveType;
         }
         else
         {
@@ -1925,6 +1930,7 @@ public sealed class LoomLiteEngine : IDisposable
             sustainLevel = 0f;
             release = 0f;
             curveType = EnvelopeCurveType.ExponentialDecay;
+            attackCurveType = EnvelopeCurveType.ExponentialDecay;
         }
 
         bool isSustained = packet.payload_type == LH_PayloadType.PcmStream ||
@@ -1943,6 +1949,7 @@ public sealed class LoomLiteEngine : IDisposable
             SustainLevel = sustainLevel,
             ReleaseMs = release,
             CurveType = curveType,
+            AttackCurveType = attackCurveType,
             TotalDurationMs = Math.Max(5.0, attack + decay + release),
             IsSustained = isSustained,
             VoiceSeed = voiceSeed,

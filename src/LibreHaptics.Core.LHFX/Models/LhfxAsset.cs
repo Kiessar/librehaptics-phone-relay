@@ -130,7 +130,11 @@ namespace LibreHaptics.Core.LHFX.Models
         public float ReleaseMs { get; set; } = 0.0f;
 
         [JsonPropertyName("curve_type")]
-        public string CurveType { get; set; } = "exponential_decay"; // linear, exponential_decay, smoothstep, logarithmic
+        public string CurveType { get; set; } = "exponential_decay"; // linear, exponential_decay, exponential_rise, smoothstep, logarithmic
+        /// <summary>Optional curve for the attack (rise) segment only. Null/empty = same as <see cref="CurveType"/>.</summary>
+        [JsonPropertyName("attack_curve_type")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? AttackCurveType { get; set; }
     }
 
     public sealed class LhfxLayer
