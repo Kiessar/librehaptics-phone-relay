@@ -3,10 +3,8 @@ using System.Net;
 using System.Net.Sockets;
 using System.Net.WebSockets;
 using System.Numerics;
-using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
-using System.Text.RegularExpressions;
 using LibreHaptics.Common.ABI;
 using LibreHaptics.Common.Coordinates;
 using LibreHaptics.Core.LHFX.Models;
@@ -28,16 +26,14 @@ public sealed class VirtualBhapticsServer : IDisposable
     public const int DefaultPrimaryPort = 15881;
     public const int DefaultSecondaryPort = 15882;
     public const int DefaultLegacyPort = 14801;
-    private const string WebSocketMagicGuid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-    private const int MaxHttpHeaderBytes = 16 * 1024;
     private const int MaxWebSocketMessageBytes = 1024 * 1024;
-    private static readonly TimeSpan HttpHeaderReadTimeout = TimeSpan.FromSeconds(5);
 
     private readonly LoomLiteEngine _engine;
     private readonly int _primaryPort;
     private readonly IPAddress _bindAddress;
     private readonly int _secondaryPort;
     private readonly int? _legacyPort;
+    private readonly string? _accessKey;
     private readonly ConcurrentDictionary<string, LhfxAsset> _registeredEffects = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<TcpClient, byte> _activeClients = new();
     private readonly IReadOnlyList<ActuatorDefinition> _vestTopology = DeviceTopologies.CreateBhapticsX40();
@@ -55,19 +51,22 @@ public sealed class VirtualBhapticsServer : IDisposable
     public int BoundSecondaryPort { get; private set; }
     public int? BoundLegacyPort { get; private set; }
     public long ProcessedMessageCount { get; private set; }
+    public long RejectedUnauthorizedCount { get; private set; }
 
     public VirtualBhapticsServer(
         LoomLiteEngine engine,
         int primaryPort = DefaultPrimaryPort,
         int secondaryPort = DefaultSecondaryPort,
         int? legacyPort = DefaultLegacyPort,
-        IPAddress? bindAddress = null)
+        IPAddress? bindAddress = null,
+        string? accessKey = null)
     {
         _engine = engine ?? throw new ArgumentNullException(nameof(engine));
         _primaryPort = primaryPort;
         _secondaryPort = secondaryPort;
         _legacyPort = legacyPort;
         _bindAddress = bindAddress ?? IPAddress.Loopback;
+        _accessKey = accessKey?.Trim();
     }
 
     public void Start()
@@ -159,12 +158,23 @@ public sealed class VirtualBhapticsServer : IDisposable
             using (client)
             {
                 using var stream = client.GetStream();
-                string httpRequest = await ReadHttpHeadersAsync(stream, ct).ConfigureAwait(false);
+                string httpRequest = await IngressSecurity.ReadHttpHeadersAsync(stream, ct).ConfigureAwait(false);
                 if (string.IsNullOrEmpty(httpRequest)) return;
 
-                if (TryExtractWebSocketKey(httpRequest, out string wsKey))
+                // LAN (non-loopback) clients must present the shared access key; loopback clients
+                // (phone TEST view, local bHaptics mods) are always allowed.
+                bool isLoopback = client.Client.RemoteEndPoint is IPEndPoint remoteEp
+                                  && IngressSecurity.IsLoopback(remoteEp.Address);
+                if (!IngressSecurity.IsAuthorizedHttp(httpRequest, isLoopback, _accessKey))
                 {
-                    string acceptKey = ComputeWebSocketAccept(wsKey);
+                    RejectedUnauthorizedCount++;
+                    await stream.WriteAsync(IngressSecurity.UnauthorizedHttpResponseBytes(), ct).ConfigureAwait(false);
+                    return;
+                }
+
+                if (IngressSecurity.TryExtractWebSocketKey(httpRequest, out string wsKey))
+                {
+                    string acceptKey = IngressSecurity.ComputeWebSocketAccept(wsKey);
                     string handshake =
                         "HTTP/1.1 101 Switching Protocols\r\n" +
                         "Connection: Upgrade\r\n" +
@@ -616,47 +626,6 @@ public sealed class VirtualBhapticsServer : IDisposable
             if (i > max) max = i;
         }
         return Math.Clamp(max / 100f, 0f, 1f);
-    }
-
-    private static async Task<string> ReadHttpHeadersAsync(NetworkStream stream, CancellationToken ct)
-    {
-        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeoutCts.CancelAfter(HttpHeaderReadTimeout);
-
-        var sb = new StringBuilder();
-        var buf = new byte[1024];
-        int totalRead = 0;
-        while (!timeoutCts.IsCancellationRequested)
-        {
-            int read = await stream.ReadAsync(buf, timeoutCts.Token).ConfigureAwait(false);
-            if (read == 0) break;
-            totalRead += read;
-            if (totalRead > MaxHttpHeaderBytes)
-                return string.Empty;
-
-            sb.Append(Encoding.ASCII.GetString(buf, 0, read));
-            if (sb.ToString().Contains("\r\n\r\n", StringComparison.Ordinal))
-                break;
-        }
-        return sb.ToString();
-    }
-
-    private static bool TryExtractWebSocketKey(string headers, out string key)
-    {
-        var match = Regex.Match(headers, @"Sec-WebSocket-Key:\s*(.+)", RegexOptions.IgnoreCase);
-        if (match.Success)
-        {
-            key = match.Groups[1].Value.Trim();
-            return true;
-        }
-        key = string.Empty;
-        return false;
-    }
-
-    private static string ComputeWebSocketAccept(string key)
-    {
-        byte[] hash = SHA1.HashData(Encoding.UTF8.GetBytes(key + WebSocketMagicGuid));
-        return Convert.ToBase64String(hash);
     }
 
     private static string? TryGetString(JsonElement el, string name) =>

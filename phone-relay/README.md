@@ -60,7 +60,10 @@ The fork adds the phone app **in parallel** and leaves the upstream Quest app un
   - `VirtualTrueGearServer`: optional `bindAddress`, nullable `accessKey`
     (null = key gate disabled / upstream; empty string = fail closed for LAN clients;
     non-empty = X-LH-Key header or `?key=` query, constant-time compare, 401 otherwise).
-    `VirtualBhapticsServer` / `UdpEventReceiver`: optional bindAddress (default loopback).
+    `VirtualBhapticsServer` / `UdpEventReceiver`: optional bindAddress (default loopback)
+    plus nullable `accessKey` — same X-LH-Key gate on the bHaptics WS server, and `LHK1` +
+    HMAC-SHA256(key, payload)[:4] wrapped datagrams from non-loopback UDP senders
+    (`IngressSecurity`, shared handshake/auth helpers for all ingress servers).
   - `PlatformCapabilities`: new optional `IsPhoneRelay` (default false).
   - UI (`LibreHaptics.Player.UI`): phone features are bound to `IsPhoneRelayBuild`:
     USER/DEV switch, PC/VEST LEDs, USER relay view, TEST tab, PHONE RELAY NETWORK settings
@@ -90,6 +93,10 @@ Ports (mirrored in `src/LibreHaptics.Player.Core/LoomRelayProtocol.cs` and
   the PC link is on).
 - TCP 127.0.0.1:18290 — PC web UI (loopback only, python relay; `--ui-port`).
 - TCP 127.0.0.1:18233 — TrueGear WS port the PC relay serves to mods (unchanged).
+- LAN event ingresses on the phone while PC link is on (all key-gated; phone 0.5.26+):
+  TCP 18233 TrueGear WS, TCP 15881/15882/14801 bHaptics WS, UDP 19800 LH UDP ABI (LHK1
+  wrapped). The PC relay serves the matching loopback front doors (127.0.0.1:18233,
+  127.0.0.1:15881/15882/14801, 127.0.0.1:19800 while the phone route is active).
 
 Flow:
 
@@ -138,16 +145,22 @@ model name.
 - **Loopback by default**: on first run the phone build stores `IngressBindAddress =
   127.0.0.1` + `PhoneRelayMode = true`; nothing listens on WiFi until the user opts in
   ("ENABLE PC LINK" in the USER view or the SETTINGS checkbox).
-- **Only the TrueGear WS port (:18233) is ever exposed on WiFi.** UDP ABI 19800, bHaptics
-  15881, OWO 54020, CS2 GSI 3000 stay loopback (UDP ABI / bHaptics / OWO / GSI are loopback
-  in upstream too). PC relay `--udp` is legacy and not useful over LAN.
+- **WiFi exposure (phone 0.5.26+)**: with the PC link on, the phone binds all three event
+  doors to the LAN: TrueGear WS :18233, bHaptics WS :15881/:15882/:14801 and the LH UDP ABI
+  :19800. Every one requires the access key: WS servers take `X-LH-Key: <key>` or
+  `?key=<key>` (loopback exempt, empty key in phone mode = fail closed, mismatch ->
+  `HTTP/1.1 401 Unauthorized` + `RejectedUnauthorizedCount++`), the UDP ingress accepts
+  plain 64-byte LH frames from loopback only and `LHK1` + HMAC-SHA256(key, payload)[:4]
+  wrapped datagrams from the LAN (`RejectedUnauthorizedCount++` on bad tag/plain LAN).
+  OWO 54020 and CS2 GSI 3000 stay loopback (loopback in upstream too).
 - **Access key**: enabling the PC link auto-generates a 10-hex key (USER view shows it;
   SETTINGS allows edit + NEW KEY). Non-loopback clients must present `X-LH-Key: <key>` or
   `?key=<key>`; empty key in phone mode = all LAN clients rejected (fail closed); mismatch ->
   `HTTP/1.1 401 Unauthorized` ("LAN key required for relay") and
   `RejectedUnauthorizedCount++`. Loopback (TEST tab, local tools) is exempt.
-- PC relay: `python truegear_relay.py <phone-ip> --key <key>` injects the header into each
-  client's WS upgrade; without `--key` it warns and the phone refuses the client.
+- PC relay: `python truegear_relay.py <phone-ip> --key <key>` injects `X-LH-Key` into every
+  proxied WS upgrade (TrueGear + bHaptics) and wraps forwarded LH UDP datagrams with the
+  `LHK1` HMAC tag; without a key the phone refuses the client / drops the datagram.
 - Changing bind/key rebinds the TrueGear server live on SAVE & APPLY. Diagnostics include
   the key *state* only, never the value.
 - No TLS on any listener; the shared key crosses the LAN in plaintext (sniffable, no replay
@@ -198,8 +211,9 @@ the TCP relay and its control panel:
   phone emulator end-to-end and report refusal (e.g. 401) back to the UI.
 - Flags: `--ui-port`, `--no-ui`, `--discovery-port`, `--control-port`, `--store`,
   `--listen-port`, `--phone-port`, `--route auto|phone|librehaptics`, `--lh-host`, `--lh-port`,
-  `--bhaptics-port`, `--bhaptics-legacy-port`, `--prefer-ipv6`, legacy `[phone] [--key]` and
-  `--udp`.
+  `--bhaptics-port`, `--bhaptics-secondary-port`, `--bhaptics-legacy-port`, `--udp-port`,
+  `--prefer-ipv6`, legacy `[phone] [--key]`; `--udp` is obsolete (LH UDP forwarding is
+  managed by the ingress settings).
 
 ## Unified route: LibreHaptics desktop + bHaptics bridge
 
@@ -225,10 +239,12 @@ Default `--route auto`: the relay scans for a running LibreHaptics desktop proce
     `LH_EventPacket.CreateKinetic` (only `sequence_id` differs) and `lh_stop_packet` matches
     `CreateStopByHash(asControlPacket:true)`; FNV-1a hashes match the C# control vectors
     (`Flashlight` 0xE7060113, `Shotgun2x` 0x850757E7).
-- **LibreHaptics not running** — old behavior: 18233 is a transparent WS proxy to the paired
-  phone (X-LH-Key injected). bHaptics events are translated into a TrueGear
-  `play_effect_by_content` Shake effect around the nearest vest motors and sent to the
-  phone as well, so bHaptics mods still work without LibreHaptics.
+- **LibreHaptics not running (phone route, relay 0.6.0)** — every ingress is proxied raw to
+  the paired phone with the access key injected: TrueGear ws :18233, bHaptics ws
+  :15881/:15882/:14801 and LH UDP :19800 (64-byte frames wrapped as `LHK1` keyed datagrams).
+  The phone adapts each protocol to LibreHaptics and renders onto whichever vest it has
+  connected, so bHaptics mods, TrueGear mods and native LH UDP mods all drive the same vest
+  (see "Ingress forwarding (relay 0.6.0)" below).
 - Force one route with `--route phone` or `--route librehaptics`; endpoint overrides:
   `--lh-host`, `--lh-port`, `--bhaptics-port`, `--bhaptics-legacy-port` (0 disables).
 - Conflicts: when LibreHaptics runs with its own TrueGear emulator enabled it holds 18233
@@ -241,6 +257,40 @@ Default `--route auto`: the relay scans for a running LibreHaptics desktop proce
   returns a generic synthetic effect; bHaptics SDK2 (TLS 15882) is not emulated; registered
   `.tact` key playback approximates the original ADSR scheduler (spatial hints + layer
   freq/decay + path keyframe timing, intensity passed as energy, duration → `decay_ms`).
+
+## Ingress forwarding (relay 0.6.0)
+
+- **Phone route = raw transport, adaptation only on the phone.** TrueGear ws :18233 and bHaptics
+  ws :15881/:15882/:14801 are transparent WS proxies (X-LH-Key injected, TCP_NODELAY, no
+  re-encoding, 15 s reconnect grace kept for the game session); LH UDP :19800 forwards each
+  64-byte `LH_EventPacket` datagram untouched inside an `LHK1` + HMAC-SHA256(key,payload)[:4]
+  frame to the phone's UDP ingress. The phone runs the canonical adapters
+  (`VirtualTrueGearServer` / `VirtualBhapticsServer` / `UdpEventReceiver` -> `LoomLiteEngine`
+  -> HAL bridges), so one ingress protocol can drive any vest the phone supports
+  (TrueGear BLE, bHaptics TactSuit/Tactosy BLE, OWO) with a single adaptation hop.
+- **LibreHaptics route = relay-side conversion (unchanged):** TrueGear/bHaptics WS still map
+  to LH packets here and go to the desktop Player on 127.0.0.1:19800; the relay's own UDP
+  ingress stays unbound so the desktop Player owns port 19800. When the desktop Player is
+  detected (auto) or pinned, the forwarder releases 19800 automatically; switching back to
+  the phone route rebinds it.
+- **Local front doors** (all on 127.0.0.1): TrueGear WS `--listen-port` (18233), bHaptics WS
+  `--bhaptics-port` / `--bhaptics-secondary-port` / `--bhaptics-legacy-port`
+  (15881/15882/14801), LH UDP `--udp-port` (19800). `--bhaptics-secondary-port 0` disables
+  the secondary port.
+- **Runtime toggles + config:** web UI card "Ingress & forwarding" with live checkboxes for
+  TrueGear WS, bHaptics WS (SDK1+2) and LibreHaptics UDP ABI; each shows listening state,
+  bound ports and counters (proxied connections, forwarded/dropped UDP). Toggles persist in
+  `pairing.json` under `ingress: {truegear, bhaptics, lh_udp}` (default all true) and are
+  applied immediately (listening sockets opened/closed; LH UDP also follows the route).
+  API: `POST /api/ingress {name, enabled}`, `POST /api/test_bhaptics` (real bHaptics dot
+  Submit through :15881), `POST /api/test_lh` (64-byte kinetic LH frame through :19800).
+  `/api/state` -> `router.ingress` + `router.proxied {truegear, bhaptics}`.
+- `--udp` is obsolete: LH UDP forwarding is automatic on the phone route whenever
+  `ingress.lh_udp` is on.
+- Requires phone app 0.5.26+ (LAN-bind + key gate on bHaptics WS and the UDP ingress,
+  secondary port 15882 included). Older phone builds only serve those ingresses on loopback;
+  the relay logs connection failures and the bHaptics/LH UDP paths fail until the phone is
+  updated (TrueGear proxy still works).
 
 ## UI on the phone (0.5.23)
 
@@ -324,6 +374,20 @@ targetSdk 34, versionName 0.5.23 / versionCode 21, label "LibreHaptics Phone Rel
 
 ## Verification status
 
+- Verified (relay 0.6.0 + phone 0.5.26 ingress forwarding): Android Release build 0 errors
+  (8 pre-existing nullable warnings; aapt2 versionName 0.5.26 / versionCode 24); C# tests
+  205/205 including new `PhoneRelayIngressSecurityTests` (5): HTTP gate loopback/LAN/query/
+  fail-closed, LHK1 wrapper + HMAC tag, keyed UDP accept + forged/plain-LAN reject, keyed
+  bHaptics server still serves loopback, v4-mapped loopback mapping. Python
+  `pc-relay/test_relay_ingress.py` 7/7: LHK1 byte layout, LH UDP forward on phone route
+  (forwarded datagram = LHK1 + tag + plain 64-byte packet), release + no forwarding on the
+  LibreHaptics route, bHaptics proxy injects X-LH-Key and streams the phone 101, no-target
+  answers HTTP 503, TrueGear proxy through the generic proxy path, ingress toggle closes
+  the socket and persists (store reload sees `ingress.bhaptics == false`), lh_udp toggle
+  closes the forwarder. Relay CLI smoke run: /api/state shows all ingresses bound, UI card + test
+  buttons present, `/api/ingress` off -> 0 bHaptics sockets bound + persisted in
+  pairing.json, on -> 3 ports bound, lh_udp off -> forwarder unbound. Hardware
+  (phone+vest over LAN/BLE) not exercised here.
 - Verified (portrait DEV, 0.5.13): Android Release build 0/0; aapt2 versionName 0.5.13 /
   versionCode 11. Offscreen Avalonia 11.3.9 render of MainView at 390x844 with phone
   capabilities (LibreHaptics.Player.UI + DarkMinimalTheme, real MainViewModel) produced
@@ -409,8 +473,10 @@ targetSdk 34, versionName 0.5.23 / versionCode 21, label "LibreHaptics Phone Rel
 - The Android project is a full copy of the Quest host app; upstream fixes to that host need
   to be mirrored into `LibreHaptics.Player.Android` manually.
 - DEV console tabs are still the landscape Quest canvas; rotation is unlocked but only the USER view is responsive (portrait stacking not yet checked on a physical phone).
-- Relay `--udp` legacy. `pairing.json` is runtime state next to the script - delete it to
-  forget all paired phones on the PC (also revoke on the phone with NEW KEY / TURN OFF).
+- Relay 0.6.0 bHaptics + LH UDP forwarding needs phone 0.5.26+ (LAN-bind + key gate on those
+  ingresses). `pairing.json` is runtime state next to the script (paired phones, pinned
+  route, ingress toggles) - delete it to forget all paired phones on the PC (also revoke on
+  the phone with NEW KEY / TURN OFF).
 - On a real phone the UDP broadcast beacon path (255.255.255.255 + directed subnet
   broadcasts) and the pairing prompt overlay are untested; some OEM WiFi stacks restrict
   broadcast sends - if no beacon arrives, fall back to the manual IP+key mode.

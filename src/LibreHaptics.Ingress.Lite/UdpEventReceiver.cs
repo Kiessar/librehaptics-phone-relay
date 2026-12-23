@@ -9,6 +9,8 @@ namespace LibreHaptics.Ingress.Lite;
 /// <summary>
 /// Lokalny odbiornik UDP (domyślnie 127.0.0.1:19800) dla surowych 64-bajtowych pakietów <see cref="LH_EventPacket"/>
 /// wysyłanych przez mody VR (LemonLoader / natywne biblioteki .so).
+/// W trybie phone relay (bindAddress + accessKey) przyjmuje z LAN wyłącznie ramki opakowane
+/// <c>LHK1 + HMAC-SHA256(key, payload)[0..4]</c>; loopback nadal wysyła zwykłe pakiety.
 /// </summary>
 public sealed class UdpEventReceiver : IDisposable
 {
@@ -17,6 +19,7 @@ public sealed class UdpEventReceiver : IDisposable
     private readonly LoomLiteEngine _engine;
     private readonly int _listenPort;
     private readonly IPAddress _bindAddress;
+    private readonly string? _accessKey;
     private UdpClient? _udpClient;
     private CancellationTokenSource? _cts;
     private Task? _receiveTask;
@@ -24,6 +27,7 @@ public sealed class UdpEventReceiver : IDisposable
 
     public int BoundPort { get; private set; }
     public long ReceivedPacketCount { get; private set; }
+    public long RejectedUnauthorizedCount { get; private set; }
     public bool IsRunning => _receiveTask is { IsCompleted: false };
 
     /// <summary>
@@ -34,12 +38,22 @@ public sealed class UdpEventReceiver : IDisposable
     public UdpEventReceiver(
         LoomLiteEngine engine,
         int listenPort = DefaultPort,
-        IPAddress? bindAddress = null)
+        IPAddress? bindAddress = null,
+        string? accessKey = null)
     {
         _engine = engine ?? throw new ArgumentNullException(nameof(engine));
         _listenPort = listenPort;
         _bindAddress = bindAddress ?? IPAddress.Loopback;
+        _accessKey = accessKey?.Trim();
     }
+
+    /// <summary>
+    /// Wraps a plain LH ABI datagram for LAN transport to a phone-relay receiver:
+    /// "LHK1" + HMAC-SHA256(accessKey, payload)[0..4] + payload.
+    /// Loopback senders (mods, desktop Player) keep sending unwrapped 64-byte packets.
+    /// </summary>
+    public static byte[] BuildKeyedDatagram(string accessKey, ReadOnlySpan<byte> payload) =>
+        IngressSecurity.BuildKeyedUdpDatagram(accessKey, payload);
 
     public void Start()
     {
@@ -79,7 +93,7 @@ public sealed class UdpEventReceiver : IDisposable
             try
             {
                 var result = await _udpClient.ReceiveAsync(ct).ConfigureAwait(false);
-                ProcessDatagram(result.Buffer);
+                HandleDatagram(result.Buffer, result.RemoteEndPoint);
             }
             catch (OperationCanceledException)
             {
@@ -94,6 +108,17 @@ public sealed class UdpEventReceiver : IDisposable
                 // Izolacja błędów sieciowych — nigdy nie przerywa pracy silnika DSP
             }
         }
+    }
+
+    private void HandleDatagram(byte[] buffer, IPEndPoint remote)
+    {
+        bool isLoopback = IngressSecurity.IsLoopback(remote.Address);
+        if (!IngressSecurity.TryUnwrapUdpDatagram(buffer, isLoopback, _accessKey, out var payload))
+        {
+            RejectedUnauthorizedCount++;
+            return;
+        }
+        ProcessDatagram(payload);
     }
 
     /// <summary>

@@ -63,7 +63,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty] private string _packetHistoryFilePath = string.Empty;
     [ObservableProperty] private byte[] _liveVestLevels = new byte[42];
     [ObservableProperty] private string _activeVestChannelsText = "ACTIVE: 0/40";
-    [ObservableProperty] private string _appVersionText = "v0.5.23";
+    [ObservableProperty] private string _appVersionText = "v0.5.26";
 
     // --- Debug tab diagnostics ---
     [ObservableProperty] private string _shmStatusText = "SHM: inactive";
@@ -231,7 +231,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     public TestEventsViewModel Test { get; }
     public bool IsMobilePlatform => !IsDesktopPlatform;
     public string ViewModeBadgeText => IsDeveloperView ? "DEV VIEW" : "USER VIEW";
-    public string ExposeIngressLabel => $"Accept the PC relay on this WiFi (IPv4 + IPv6 dual-stack, TrueGear WS only, key required) · bind: {IngressBindAddress}";
+    public string ExposeIngressLabel => $"Accept the PC relay on this WiFi (TrueGear WS + bHaptics WS + LH UDP ABI, key required) · bind: {IngressBindAddress}";
     public bool IsLanRelayReady => ExposeIngressOnLan && !string.IsNullOrWhiteSpace(IngressAccessKey);
     public bool IsLanRelayOff => !ExposeIngressOnLan;
     public bool IsLanRelayMissingKey => ExposeIngressOnLan && string.IsNullOrWhiteSpace(IngressAccessKey);
@@ -576,7 +576,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         if (lan && keySet)
         {
             NetworkStatusText =
-                $"LAN relay ON: {ipText}{ip6Text} · ws :{_cfgTrueGearPort} · bind {bind} (dual-stack) · access key required · UDP/bHaptics/OWO: loopback only";
+                $"LAN relay ON: {ipText}{ip6Text} · ws :{_cfgTrueGearPort} + bHaptics WS :15881/15882/14801 + LH UDP :19800 · bind {bind} · access key required · OWO/GSI: loopback only";
             UserEndpointText = ip is not null
                 ? $"ws://{ip}:{_cfgTrueGearPort}"
                 : ip6 is not null ? $"ws://[{ip6}]:{_cfgTrueGearPort}" : "ws://<phone-ip>:18233";

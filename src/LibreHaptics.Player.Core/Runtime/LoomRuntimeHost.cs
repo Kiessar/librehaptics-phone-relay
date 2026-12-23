@@ -105,6 +105,8 @@ public sealed class LoomRuntimeHost : IDisposable
     private int _owoIngressPort = -1;
     private int _trueGearPort = -1;
     private string? _trueGearAccessKey = null;
+    private string? _udpAccessKey = null;
+    private string? _bhapticsAccessKey = null;
     private IPAddress? _udpBind;
     private IPAddress? _bhapticsBind;
     private IPAddress? _trueGearBind;
@@ -772,22 +774,29 @@ public sealed class LoomRuntimeHost : IDisposable
         IPAddress ingressBind = phoneRelay ? ResolveIngressBindAddress(cfg) : IPAddress.Loopback;
         string? accessKey = phoneRelay ? (cfg.IngressAccessKey?.Trim() ?? string.Empty) : null;
 
-        // 1. UDP ABI ingress — loopback only (never exposed on the LAN; the LAN relay uses the keyed WS ingress)
-        if (_udpReceiver == null || _udpPort != cfg.LocalUdpEventPort || _udpBind != IPAddress.Loopback)
+        // 1. UDP ABI ingress — 64-byte LH packets. Upstream builds stay loopback-only (plain packets).
+        //    Phone relay: LAN bind + LHK1 keyed datagrams (IngressSecurity), so the PC relay can forward
+        //    native LibreHaptics events without re-encoding them through another protocol.
+        IPAddress udpBind = phoneRelay ? ingressBind : IPAddress.Loopback;
+        string? udpAccessKey = phoneRelay ? accessKey : null;
+        if (_udpReceiver == null || _udpPort != cfg.LocalUdpEventPort || _udpBind != udpBind
+            || !string.Equals(_udpAccessKey, udpAccessKey, StringComparison.Ordinal))
         {
             if (_udpReceiver != null)
             {
-                toDispose.Add(_udpReceiver);
+                // Dispose before rebinding: the port is reused on a bind/key change.
+                try { _udpReceiver.Dispose(); } catch { }
                 _udpReceiver = null;
             }
             _udpPort = -1;
             try
             {
-                _udpReceiver = new UdpEventReceiver(_engine, cfg.LocalUdpEventPort, IPAddress.Loopback);
+                _udpReceiver = new UdpEventReceiver(_engine, cfg.LocalUdpEventPort, udpBind, udpAccessKey);
                 _udpReceiver.ActiveGameAnnounced += QueueActiveGameIdChange;
                 _udpReceiver.Start();
                 _udpPort = cfg.LocalUdpEventPort;
-                _udpBind = IPAddress.Loopback;
+                _udpBind = udpBind;
+                _udpAccessKey = udpAccessKey;
             }
             catch (SocketException ex) when (ex.SocketErrorCode == SocketError.AddressAlreadyInUse)
             {
@@ -848,19 +857,22 @@ public sealed class LoomRuntimeHost : IDisposable
             }
             _bhapticsEnabledState = 0;
         }
-        else if (_bhapticsServer == null || _bhapticsEnabledState != 1 || _bhapticsBind != IPAddress.Loopback)
+        else if (_bhapticsServer == null || _bhapticsEnabledState != 1 || _bhapticsBind != ingressBind
+                 || !string.Equals(_bhapticsAccessKey, accessKey, StringComparison.Ordinal))
         {
             if (_bhapticsServer != null)
             {
-                toDispose.Add(_bhapticsServer);
+                // Dispose before rebinding: ports 15881/15882/14801 are reused on a bind/key change.
+                try { _bhapticsServer.Dispose(); } catch { }
                 _bhapticsServer = null;
             }
             try
             {
-                _bhapticsServer = new VirtualBhapticsServer(_engine, bindAddress: IPAddress.Loopback);
+                _bhapticsServer = new VirtualBhapticsServer(_engine, bindAddress: ingressBind, accessKey: accessKey);
                 _bhapticsServer.Start();
                 _bhapticsEnabledState = 1;
-                _bhapticsBind = IPAddress.Loopback;
+                _bhapticsBind = ingressBind;
+                _bhapticsAccessKey = accessKey;
             }
             catch (SocketException ex) when (ex.SocketErrorCode == SocketError.AddressAlreadyInUse)
             {

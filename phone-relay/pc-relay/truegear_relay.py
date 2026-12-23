@@ -34,6 +34,7 @@ import math
 import os
 import re
 import secrets
+import select
 import socket
 import struct
 import subprocess
@@ -48,7 +49,8 @@ DISCOVERY_PORT = 19877
 CONTROL_PORT = 18234
 UI_PORT = 18290
 PROTOCOL = "lhrelay1"
-RELAY_VERSION = "0.5.23"
+RELAY_VERSION = "0.6.0"
+UDP_KEY_MAGIC = b"LHK1"
 MAX_HTTP_HEADER = 32768
 DISCOVERY_FRESH_SECONDS = 8.0
 
@@ -111,6 +113,24 @@ def phone_proof(key_hex: str) -> str:
     return hmac.new(key_hex.encode("ascii"), b"lhrelay1-phone-accept", hashlib.sha256).hexdigest()
 
 
+def build_keyed_udp_datagram(access_key: str, payload: bytes) -> bytes:
+    """LAN-wrapped LH UDP ABI frame: b'LHK1' + HMAC-SHA256(key, payload)[:4] + payload.
+
+    Mirrors LibreHaptics.Ingress.Lite.IngressSecurity.BuildKeyedUdpDatagram (C#); the phone's
+    UDP ingress only accepts plain 64-byte frames from loopback and this wrapper from the LAN.
+    """
+    key = (access_key or "").strip()
+    if not key or not payload:
+        raise ValueError("keyed LH UDP frame needs a non-empty key and payload")
+    tag = hmac.new(key.encode("utf-8"), payload, hashlib.sha256).digest()[:4]
+    return UDP_KEY_MAGIC + tag + payload
+
+
+def lh_udp_payload_size_ok(payload: bytes) -> bool:
+    """LH ABI datagrams carry one or more 64-byte LH_EventPacket frames."""
+    return len(payload) >= 64 and len(payload) % 64 == 0
+
+
 # ----------------------------------------------------------------------------- relay state
 
 class RelayState:
@@ -135,6 +155,9 @@ class RelayState:
         self.phone_telemetry: dict[str, dict] = {}
         self.phone_telemetry_at: dict[str, float] = {}
         self.pairing: dict = {"state": "idle"}
+        self.ingress: dict[str, bool] = {"truegear": True, "bhaptics": True, "lh_udp": True}
+        self.lh_udp_port: int = LH_UDP_ABI_PORT
+        self.phone_udp_port: int = LH_UDP_ABI_PORT
         self.logs: collections.deque[str] = collections.deque(maxlen=120)
         self.load_store()
 
@@ -159,13 +182,20 @@ class RelayState:
                 self.selected_id = str(sel) if sel else None
                 if self.selected_id and self.selected_id not in self.paired:
                     self.selected_id = None
+                ing = data.get("ingress")
+                if isinstance(ing, dict):
+                    for name in ("truegear", "bhaptics", "lh_udp"):
+                        val = ing.get(name)
+                        if isinstance(val, bool):
+                            self.ingress[name] = val
         except FileNotFoundError:
             pass
         except Exception:
             pass
 
     def save_store_locked(self) -> None:
-        data = {"selected": self.selected_id, "paired": self.paired, "route": self.route_pref}
+        data = {"selected": self.selected_id, "paired": self.paired, "route": self.route_pref,
+                "ingress": self.ingress}
         tmp = self.store_path + ".tmp"
         try:
             with open(tmp, "w", encoding="utf-8") as fh:
@@ -332,6 +362,7 @@ class RelayState:
                 "protocol": PROTOCOL, "relay_version": RELAY_VERSION, "ui_port": self.ui_port, "listen_port": self.listen_port,
                 "discovery_port": self.discovery_port, "control_port": self.control_port,
                 "route_pref": self.route_pref,
+                "ingress": dict(self.ingress),
                 "manual": ({"ip": self.manual_phone, "override": bool(self.manual_override)} if self.manual_phone else None),
                 "phone_telemetry": tele, "phone_telemetry_age": tele_age,
                 "phones": phones,
@@ -497,6 +528,42 @@ def pair_worker(state: RelayState, phone_id: str, ip: str, ctl: int, name: str, 
 
 # ----------------------------------------------------------------------------- TCP relay (18233)
 
+def http_short_error(code: int, message: str) -> bytes:
+    """Minimal plain-text HTTP error response for a refused ingress connection."""
+    reason = {400: "Bad Request", 502: "Bad Gateway", 503: "Service Unavailable"}.get(code, "Error")
+    body = message.encode("utf-8")
+    head = (f"HTTP/1.1 {code} {reason}\r\nContent-Type: text/plain; charset=utf-8\r\n"
+            f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n")
+    return head.encode("ascii") + body
+
+
+def refuse_client(client: socket.socket, code: int, message: str) -> None:
+    """Answer a refused ingress connection without a TCP RST (drain request bytes, then half-close)."""
+    try:
+        client.settimeout(0.5)
+        buf = b""
+        try:
+            while b"\r\n\r\n" not in buf and len(buf) < MAX_HTTP_HEADER:
+                chunk = client.recv(4096)
+                if not chunk:
+                    break
+                buf += chunk
+        except OSError:
+            pass
+        client.sendall(http_short_error(code, message))
+        try:
+            client.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+    except OSError:
+        pass
+    finally:
+        try:
+            client.close()
+        except OSError:
+            pass
+
+
 def prepare_client_bytes(client: socket.socket, key: str | None) -> bytes:
     """Read the first HTTP request and inject X-LH-Key (when we have one) before forwarding upstream."""
     buf = b""
@@ -570,19 +637,35 @@ def _open_upstream(target: dict, request_head: bytes, first_rest: bytes, drain_r
         raise
 
 
+def _target_with_port(target: dict, port: int | None) -> dict:
+    """Copy of a resolved target with an ingress-specific phone port (bHaptics proxy uses 15881 etc.)."""
+    if port is None or target.get("port") == port:
+        return target
+    return {**target, "port": port}
+
+
 def handle_client(state: RelayState, client: socket.socket) -> None:
-    peer = client.getpeername()
     router = getattr(state, "router", None)
     if router is not None and router.route() == "librehaptics":
         router.serve_truegear_connection(client)
         return
+    if router is not None:
+        router.stats["tg_proxied"] += 1
+    proxy_client_to_phone(state, client)
+
+
+def proxy_client_to_phone(state: RelayState, client: socket.socket, upstream_port: int | None = None) -> None:
+    """Transparent TCP/WS proxy to the phone's matching ingress (key injected).
+
+    Keeps the envelope untouched (no re-encoding) so this is the lowest-latency path: the phone
+    adapts protocol events to LibreHaptics itself and renders onto whatever vest is connected.
+    """
+    peer = client.getpeername()
     target = state.resolve_target()
+    if target and upstream_port:
+        target = _target_with_port(target, upstream_port)
     if not target:
-        try:
-            client.sendall(http_short_error(503, "No phone selected or paired - open the relay web UI"))
-        except OSError:
-            pass
-        client.close()
+        refuse_client(client, 503, "No phone selected or paired - open the relay web UI")
         state.log(f"[relay] {peer[0]}:{peer[1]} refused - no phone selected/paired yet")
         return
 
@@ -635,7 +718,7 @@ def handle_client(state: RelayState, client: socket.socket) -> None:
         nonlocal generation
         deadline = time.monotonic() + grace
         while time.monotonic() < deadline:
-            tgt = state.resolve_target() or target
+            tgt = _target_with_port(state.resolve_target() or target, upstream_port)
             try:
                 up, leftover = _open_upstream(tgt, request_head, b"", drain_replay=True)
                 generation += 1
@@ -696,62 +779,6 @@ def handle_client(state: RelayState, client: socket.socket) -> None:
                             holder["up"] = None
     finally:
         finish()
-
-
-def serve_relay(state: RelayState) -> None:
-    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    try:
-        server.bind(("127.0.0.1", state.listen_port))
-    except OSError as exc:
-        sys.exit(f"Cannot bind 127.0.0.1:{state.listen_port} ({exc}).\n"
-                 "TrueGear Player or LibreHaptics' TrueGear emulator is probably still running and holding the port - "
-                 "close TrueGear Player / disable the LibreHaptics TrueGear emulator and retry.")
-    server.listen(16)
-    print(f"[relay] 127.0.0.1:{state.listen_port}: TrueGear WS -> phone relay (auto switch to LibreHaptics UDP when it runs)", flush=True)
-    while True:
-        client, _ = server.accept()
-        try:
-            client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        except OSError:
-            pass
-        threading.Thread(target=handle_client, args=(state, client), daemon=True).start()
-
-
-def serve_udp(phone: str, listen_port: int, phone_port: int) -> None:
-    """Legacy LH_EventPacket UDP ABI forwarder (phone UDP ingress is loopback-only now)."""
-    import selectors
-    local = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    local.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    try:
-        local.bind(("127.0.0.1", listen_port))
-    except OSError as exc:
-        print(f"[udp] cannot bind 127.0.0.1:{listen_port}: {exc} (skipping UDP)", flush=True)
-        return
-    print(f"[udp] legacy UDP forward 127.0.0.1:{listen_port} -> {phone}:{phone_port}", flush=True)
-    routes: dict[tuple[str, int], socket.socket] = {}
-    sel = selectors.DefaultSelector()
-    sel.register(local, selectors.EVENT_READ, data=None)
-    while True:
-        for key, _ in sel.select():
-            sock = key.fileobj
-            data, addr = sock.recvfrom(65536)
-            if sock is local:
-                up = routes.get(addr)
-                if up is None:
-                    up = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                    up.connect((phone, phone_port))
-                    routes[addr] = up
-                    sel.register(up, selectors.EVENT_READ, data=addr)
-                try:
-                    up.send(data)
-                except OSError:
-                    pass
-            else:
-                try:
-                    local.sendto(data, key.data)
-                except OSError:
-                    pass
 
 
 # ----------------------------------------------------------------------------- LibreHaptics unified ingress
@@ -1209,19 +1236,236 @@ def _scan_librehaptics_processes() -> list[str]:
     return sorted(set(n for n in names if n))
 
 
+class LocalTcpIngress:
+    """Loopback TCP ingress listener that can be enabled/disabled at runtime (web UI + config store).
+
+    All three protocol front doors (TrueGear WS 18233, bHaptics WS 15881/15882/14801) share this:
+    accept a connection with TCP_NODELAY and hand the socket to the router's connection handler.
+    Disabling closes the listening socket (refused connections, no damage to the other ingresses).
+    """
+
+    def __init__(self, name: str, port: int | None, handler, log):
+        self.name = name
+        self.port = int(port or 0)
+        self.handler = handler
+        self.log = log
+        self._sock: socket.socket | None = None
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+        self.error: str | None = None
+        self.accepted = 0
+
+    @property
+    def bound(self) -> bool:
+        return self._sock is not None
+
+    def start(self) -> bool:
+        with self._lock:
+            if self._sock is not None or not self.port:
+                return self._sock is not None
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                srv.bind(("127.0.0.1", self.port))
+                srv.listen(16)
+            except OSError as exc:
+                srv.close()
+                self.error = str(exc)
+                self.log(f"[ingress] {self.name} port {self.port} busy ({exc}) - ingress disabled until freed")
+                return False
+            self._sock = srv
+            self.error = None
+            self._thread = threading.Thread(target=self._accept_loop, args=(srv,), daemon=True, name=f"in-{self.name}")
+            self._thread.start()
+            self.log(f"[ingress] {self.name} listening on 127.0.0.1:{self.port}")
+            return True
+
+    def _accept_loop(self, srv: socket.socket) -> None:
+        while True:
+            try:
+                client, _ = srv.accept()
+            except OSError:
+                break
+            if self._sock is not srv:
+                try:
+                    client.close()
+                except OSError:
+                    pass
+                break
+            try:
+                client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+            self.accepted += 1
+            threading.Thread(target=self._dispatch, args=(client,), daemon=True, name=f"cl-{self.name}").start()
+
+    def _dispatch(self, client: socket.socket) -> None:
+        try:
+            self.handler(client)
+        except Exception as exc:
+            self.log(f"[ingress] {self.name} connection failed: {exc}")
+            try:
+                client.close()
+            except OSError:
+                pass
+
+    def stop(self) -> None:
+        with self._lock:
+            srv, self._sock = self._sock, None
+        if srv is not None:
+            try:
+                srv.close()
+            except OSError:
+                pass
+            self.log(f"[ingress] {self.name} stopped")
+
+    def describe(self) -> dict:
+        return {"name": self.name, "port": self.port, "bound": self.bound,
+                "accepted": self.accepted, "error": self.error}
+
+
+class LhUdpForwarder:
+    """127.0.0.1:<port> LH_EventPacket UDP ABI ingress -> paired phone's LAN keyed UDP ingress.
+
+    Mods/native games on the PC write plain 64-byte LH frames to 127.0.0.1:19800. While the phone
+    route is active this forwarder wraps each datagram (LHK1 + HMAC tag) and sends it straight to
+    the phone's VirtualBhaptics/TrueGear/LH adapter chain — no protocol round trip, lowest latency.
+    In the LibreHaptics-desktop route it stays unbound so the desktop Player owns port 19800.
+    """
+
+    def __init__(self, router, port: int, phone_port: int, log):
+        self.router = router
+        self.port = int(port)
+        self.phone_port = int(phone_port)
+        self.log = log
+        self._sock: socket.socket | None = None
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+        self._tx: socket.socket | None = None
+        self.error: str | None = None
+        self.forwarded = 0
+        self.dropped = 0
+        self.bad = 0
+
+    @property
+    def bound(self) -> bool:
+        return self._sock is not None
+
+    def start(self) -> bool:
+        with self._lock:
+            if self._sock is not None:
+                return True
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                s.bind(("127.0.0.1", self.port))
+            except OSError as exc:
+                s.close()
+                self.error = str(exc)
+                self.log(f"[lh-udp] port {self.port} busy ({exc}) - LH UDP forwarding idle")
+                return False
+            s.setblocking(False)
+            self._sock = s
+            self.error = None
+            self._thread = threading.Thread(target=self._loop, args=(s,), daemon=True, name="lh-udp")
+            self._thread.start()
+            self.log(f"[lh-udp] listening on 127.0.0.1:{self.port} -> phone UDP :{self.phone_port} (keyed LHK1)")
+            return True
+
+    def _loop(self, s: socket.socket) -> None:
+        while True:
+            try:
+                ready, _, _ = select.select([s], [], [], 0.25)
+            except (OSError, ValueError):
+                break
+            if self._sock is not s:
+                break
+            if not ready:
+                continue
+            try:
+                data, _addr = s.recvfrom(65536)
+            except OSError:
+                continue
+            self._forward(data)
+
+    def _forward(self, data: bytes) -> None:
+        if self.router.route() != "phone":
+            return
+        if not lh_udp_payload_size_ok(data):
+            self.bad += 1
+            return
+        target = self.router.state.resolve_target()
+        key = str((target or {}).get("key") or "")
+        if not target or not key:
+            self.dropped += 1
+            return
+        try:
+            wrapped = build_keyed_udp_datagram(key, data)
+        except ValueError:
+            self.dropped += 1
+            return
+        ip = target["ip"]
+        scope = int(target.get("scope") or 0)
+        try:
+            tx = self._tx_socket(ip)
+            if ":" in ip:
+                tx.sendto(wrapped, (ip, self.phone_port, 0, scope))
+            else:
+                tx.sendto(wrapped, (ip, self.phone_port))
+            self.forwarded += 1
+        except OSError as exc:
+            self.dropped += 1
+            self.log(f"[lh-udp] send to {display_addr(ip, scope)}:{self.phone_port} failed: {exc}")
+
+    def _tx_socket(self, ip: str) -> socket.socket:
+        fam = socket.AF_INET6 if ":" in ip else socket.AF_INET
+        if self._tx is None or self._tx.family != fam:
+            if self._tx is not None:
+                try:
+                    self._tx.close()
+                except OSError:
+                    pass
+            self._tx = socket.socket(fam, socket.SOCK_DGRAM)
+        return self._tx
+
+    def stop(self) -> None:
+        with self._lock:
+            s, self._sock = self._sock, None
+        if s is not None:
+            try:
+                s.close()
+            except OSError:
+                pass
+            self.log("[lh-udp] forwarding idle (port released)")
+        if self._tx is not None:
+            try:
+                self._tx.close()
+            except OSError:
+                pass
+            self._tx = None
+
+    def describe(self) -> dict:
+        return {"port": self.port, "phone_port": self.phone_port, "bound": self.bound,
+                "forwarded": self.forwarded, "dropped": self.dropped, "bad": self.bad, "error": self.error}
+
+
 class UnifiedRouter:
     """Routes protocol events either into LibreHaptics desktop (LH_EventPacket UDP) or to the paired phone."""
 
     def __init__(self, state: "RelayState", route_setting: str = "auto", lh_host: str = "127.0.0.1",
                  lh_port: int = LH_UDP_PORT, bhaptics_port: int = BHAPTICS_PORT,
-                 bhaptics_legacy_port: int | None = BHAPTICS_LEGACY_PORT, listen_port: int = TRUEGEAR_WS_PORT):
+                 bhaptics_secondary_port: int = BHAPTICS_SECONDARY_PORT,
+                 bhaptics_legacy_port: int | None = BHAPTICS_LEGACY_PORT, listen_port: int = TRUEGEAR_WS_PORT,
+                 bhaptics_phone_ports: dict[int, int] | None = None):
         self.state = state
-        self.route_setting = route_setting if route_setting in ("auto", "phone", "librehaptics") else "auto"
+        self._route_setting = route_setting if route_setting in ("auto", "phone", "librehaptics") else "auto"
         self.lh_host = lh_host
         self.lh_port = lh_port
         self.bhaptics_port = bhaptics_port
+        self.bhaptics_secondary_port = bhaptics_secondary_port
         self.bhaptics_legacy_port = bhaptics_legacy_port
         self.listen_port = listen_port
+        self.bhaptics_phone_ports = dict(bhaptics_phone_ports or {})
         self.lock = threading.RLock()
         self.librehaptics_running = False
         self.librehaptics_names: list[str] = []
@@ -1232,7 +1476,8 @@ class UnifiedRouter:
         self.active_keys: dict[int, str] = {}
         self.timers: set[threading.Timer] = set()
         self.epoch = 0
-        self.stats = {"lh_packets": 0, "phone_events": 0, "tg_clients": 0, "bh_clients": 0}
+        self.stats = {"lh_packets": 0, "phone_events": 0, "tg_clients": 0, "bh_clients": 0,
+                      "tg_proxied": 0, "bh_proxied": 0}
         if ":" in (lh_host or ""):
             self._udp = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
             self._lh_addr = (lh_host, lh_port, 0, 0)
@@ -1240,10 +1485,36 @@ class UnifiedRouter:
             self._udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             self._lh_addr = (lh_host, lh_port)
 
+        ports: list[int] = []
+        for port in (bhaptics_port, bhaptics_secondary_port, bhaptics_legacy_port):
+            if port and port not in ports:
+                ports.append(port)
+        self.bh_ingresses: dict[int, LocalTcpIngress] = {
+            port: LocalTcpIngress(
+                f"bhaptics-{port}", port,
+                (lambda client, p=port: self.serve_bhaptics_client(client, p)), state.log)
+            for port in ports
+        }
+        self.tg_ingress = LocalTcpIngress("truegear", listen_port, (lambda client: handle_client(state, client)), state.log)
+        self.lh_udp = LhUdpForwarder(self, getattr(state, "lh_udp_port", LH_UDP_PORT),
+                                     getattr(state, "phone_udp_port", LH_UDP_PORT), state.log)
+
     # ---- routing decision
+    @property
+    def route_setting(self) -> str:
+        return self._route_setting
+
+    @route_setting.setter
+    def route_setting(self, value: str) -> None:
+        if value not in ("auto", "phone", "librehaptics"):
+            return
+        self._route_setting = value
+        if hasattr(self, "tg_ingress"):
+            self.sync_ingress()
+
     def route(self) -> str:
-        if self.route_setting in ("phone", "librehaptics"):
-            return self.route_setting
+        if self._route_setting in ("phone", "librehaptics"):
+            return self._route_setting
         return "librehaptics" if self.librehaptics_running else "phone"
 
     def detect_once(self) -> None:
@@ -1257,18 +1528,39 @@ class UnifiedRouter:
             if running:
                 self.state.log(f"[route] LibreHaptics desktop detected ({', '.join(names[:3])}) - events go to LH UDP {self.lh_host}:{self.lh_port}")
             else:
-                self.state.log("[route] LibreHaptics desktop not running - TrueGear relay uses the phone target")
+                self.state.log("[route] LibreHaptics desktop not running - relay uses the phone target")
+            self.sync_ingress()
+
+    # ---- ingress lifecycle (web UI toggles + persisted settings + route-aware LH UDP)
+    def sync_ingress(self) -> None:
+        """Start/stop listeners from RelayState.ingress; LH UDP is bound only while the phone route is active."""
+        settings = getattr(self.state, "ingress", {}) or {}
+        want_tg = bool(settings.get("truegear", True))
+        want_bh = bool(settings.get("bhaptics", True))
+        want_lh = bool(settings.get("lh_udp", True)) and self.route() == "phone"
+        if want_tg:
+            if not self.tg_ingress.bound:
+                self.tg_ingress.start()
+        else:
+            self.tg_ingress.stop()
+        for ingress in self.bh_ingresses.values():
+            if want_bh:
+                if not ingress.bound:
+                    ingress.start()
+            else:
+                ingress.stop()
+        with self.lock:
+            self.bhaptics_ports_bound = [p for p, ing in self.bh_ingresses.items() if ing.bound]
+        if want_lh:
+            if not self.lh_udp.bound:
+                self.lh_udp.start()
+        else:
+            self.lh_udp.stop()
 
     def start(self) -> None:
         self.detect_once()
+        self.sync_ingress()
         threading.Thread(target=self._detection_loop, daemon=True, name="lh-detect").start()
-        ports = []
-        if self.bhaptics_port:
-            ports.append(self.bhaptics_port)
-        if self.bhaptics_legacy_port and self.bhaptics_legacy_port != self.bhaptics_port:
-            ports.append(self.bhaptics_legacy_port)
-        for port in ports:
-            threading.Thread(target=self._bhaptics_server_loop, args=(port,), daemon=True, name=f"bh-{port}").start()
 
     def _detection_loop(self) -> None:
         while True:
@@ -1277,19 +1569,26 @@ class UnifiedRouter:
 
     def describe(self) -> dict:
         route = self.route()
-        if self.route_setting == "phone":
+        if self._route_setting == "phone":
             reason = "pinned to phone"
-        elif self.route_setting == "librehaptics":
+        elif self._route_setting == "librehaptics":
             reason = "pinned to LibreHaptics UDP"
         else:
             reason = ("auto: LibreHaptics desktop detected" if self.librehaptics_running
                       else "auto: no LibreHaptics desktop detected, using phone")
-        return {"route": route, "setting": self.route_setting, "reason": reason,
+        return {"route": route, "setting": self._route_setting, "reason": reason,
                 "librehaptics_running": self.librehaptics_running,
                 "librehaptics_processes": list(self.librehaptics_names),
                 "lh_host": self.lh_host, "lh_port": self.lh_port,
                 "bhaptics_port": self.bhaptics_port, "bhaptics_ports_bound": list(self.bhaptics_ports_bound),
+                "bhaptics_secondary_port": self.bhaptics_secondary_port,
                 "bhaptics_legacy_port": self.bhaptics_legacy_port,
+                "ingress": {
+                    "truegear": self.tg_ingress.describe(),
+                    "bhaptics": [ing.describe() for ing in self.bh_ingresses.values()],
+                    "lh_udp": self.lh_udp.describe(),
+                },
+                "proxied": {"truegear": self.stats["tg_proxied"], "bhaptics": self.stats["bh_proxied"]},
                 "lh_packets": self.stats["lh_packets"], "phone_events": self.stats["phone_events"],
                 "tg_registered": len(self.tg_registered), "bh_keys": len(self.bh_key_meta),
                 "active_keys": len(self.active_keys)}
@@ -1502,30 +1801,19 @@ class UnifiedRouter:
         return None
 
     # ---- bHaptics ingest
-    def _bhaptics_server_loop(self, port: int) -> None:
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            srv.bind(("127.0.0.1", port))
-            srv.listen(16)
-        except OSError as exc:
-            srv.close()
-            self.state.log(f"[bhaptics] port {port} busy ({exc}) - bHaptics ingress on this port disabled")
+    def serve_bhaptics_client(self, client: socket.socket, port: int) -> None:
+        """bHaptics WS connection: proxy raw to the phone (phone route) or adapt locally (LibreHaptics/UDP route)."""
+        if self.route() == "phone":
+            if not self.state.resolve_target():
+                refuse_client(client, 503, "No phone selected or paired - open the relay web UI")
+                self.state.log(f"[bhaptics] :{port} refused - no phone selected/paired yet")
+                return
+            self.stats["bh_proxied"] += 1
+            phone_port = self.bhaptics_phone_ports.get(port, port)
+            self.state.log(f"[bhaptics] :{port} -> phone :{phone_port} transparent proxy (phone adapts to LibreHaptics)")
+            proxy_client_to_phone(self.state, client, upstream_port=phone_port)
             return
-        with self.lock:
-            if port not in self.bhaptics_ports_bound:
-                self.bhaptics_ports_bound.append(port)
-        self.state.log(f"[bhaptics] listening on ws://127.0.0.1:{port} (SDK1 Submit dot/path/key -> LibreHaptics format)")
-        while True:
-            try:
-                client, _ = srv.accept()
-            except OSError:
-                break
-            try:
-                client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            except OSError:
-                pass
-            threading.Thread(target=self.serve_bhaptics_connection, args=(client, port), daemon=True).start()
+        self.serve_bhaptics_connection(client, port)
 
     def serve_bhaptics_connection(self, client: socket.socket, port: int) -> None:
         peer = client.getpeername()
@@ -1898,6 +2186,11 @@ button.ghost{background:transparent}button.danger{background:#391313;border-colo
 .badge{font:700 9px var(--mono);letter-spacing:.5px;padding:2px 6px;border-radius:999px;margin-left:6px;vertical-align:middle}
 .badge.on{background:#0e2f1a;color:#6ee7a0}.badge.off{background:#2c2313;color:#f5c26b}.badge.paired{background:#33200c;color:#ffb066}
 .actions{display:flex;gap:6px;flex-wrap:wrap}
+.toggle{display:flex;align-items:center;gap:10px;padding:8px 0;border-top:1px solid var(--line);cursor:pointer;flex-wrap:wrap}
+.toggle:first-of-type{border-top:0}
+.toggle input[type=checkbox]{width:16px;height:16px;accent-color:var(--accent);flex:none}
+.toggle .tname{font-weight:600;font-size:13px;min-width:170px}
+.toggle .meta{margin:0}
 .row{display:flex;align-items:center;gap:10px;margin:6px 0}
 .row label{width:140px;color:var(--muted);font-size:12px}
 input[type=range]{flex:1;accent-color:var(--accent)}
@@ -1930,13 +2223,21 @@ pre#logs{margin:0;font:11px var(--mono);color:#aab2bd;white-space:pre-wrap;max-h
     <div id="chain" class="status"></div>
     <div id="ctlStatus" class="status"></div>
   </section>
+  <section class="card" id="ingCard">
+    <h2>Ingress &amp; forwarding</h2>
+    <p class="hint">Local protocol front doors on 127.0.0.1. <b>Phone route:</b> transparent proxy with key injected - the phone adapts the protocol to LibreHaptics and drives whichever vest is connected. <b>LibreHaptics route:</b> events are converted here into LH_EventPacket UDP. The LH UDP ingress is bound only while the phone route is active (the desktop Player owns 19800 otherwise).</p>
+    <label class="toggle"><input type="checkbox" id="ingTg"><span class="tname">TrueGear WS</span><span class="meta" id="ingTgMeta"></span></label>
+    <label class="toggle"><input type="checkbox" id="ingBh"><span class="tname">bHaptics WS (SDK1+2)</span><span class="meta" id="ingBhMeta"></span></label>
+    <label class="toggle"><input type="checkbox" id="ingLh"><span class="tname">LibreHaptics UDP ABI</span><span class="meta" id="ingLhMeta"></span></label>
+    <div id="ingStatus" class="status"></div>
+  </section>
   <section class="card" id="pairCard">
     <h2>Pairing</h2>
     <div id="pairBody"></div>
   </section>
   <section class="card">
     <h2>Test vibrations</h2>
-    <p class="hint">Sends a real TrueGear effect through the relay to the phone (key injected) - tests discovery, pairing, key and forwarding end-to-end.</p>
+    <p class="hint">Sends real effects through the enabled ingresses to the phone (key injected) - tests discovery, pairing, key and forwarding end-to-end for each supported protocol.</p>
     <div class="row"><label>Intensity (1-150)</label><input type="range" id="intensity" min="1" max="150" value="60"><span class="val" id="intVal">60</span></div>
     <div class="row"><label>Duration (ms)</label><input type="range" id="duration" min="50" max="1500" step="50" value="300"><span class="val" id="durVal">300</span></div>
     <div class="buttons">
@@ -1944,6 +2245,8 @@ pre#logs{margin:0;font:11px var(--mono);color:#aab2bd;white-space:pre-wrap;max-h
       <button data-pattern="back">BACK PULSE</button>
       <button data-pattern="all">ALL SHAKE</button>
       <button data-pattern="center">CENTER THUMP</button>
+      <button id="bhTest">bHAPTICS DOT</button>
+      <button id="lhTest">LH UDP PULSE</button>
       <button id="stopBtn" class="danger">STOP ALL</button>
     </div>
     <div id="testStatus" class="status"></div>
@@ -1986,6 +2289,17 @@ function render(){
   const r=state.router;
   $('route').textContent = r ? ('route: '+(r.route==='librehaptics'?'LibreHaptics UDP '+r.lh_port+' (unified)':'phone'+(r.setting==='auto'?' (no LibreHaptics detected)':''))+(r.bhaptics_ports_bound.length?' · bHaptics ws :'+r.bhaptics_ports_bound.join(','):'')) : '';
   if(r) $('routeSel').value = r.setting || 'auto';
+  const ig=state.ingress||{truegear:true,bhaptics:true,lh_udp:true};
+  $('ingTg').checked=!!ig.truegear; $('ingBh').checked=!!ig.bhaptics; $('ingLh').checked=!!ig.lh_udp;
+  const ingInfo=r&&r.ingress;
+  if(ingInfo){
+    const tg=ingInfo.truegear, bh=(ingInfo.bhaptics||[]), lh=ingInfo.lh_udp;
+    $('ingTgMeta').textContent=tg.bound?('listening 127.0.0.1:'+tg.port+' · proxied '+(r.proxied?r.proxied.truegear:0)):('off'+(tg.error?' ('+tg.error+')':''));
+    const bhBound=bh.filter(b=>b.bound).map(b=>b.port);
+    const bhErr=bh.find(b=>b.error);
+    $('ingBhMeta').textContent=bhBound.length?('listening '+bhBound.map(p=>':'+p).join(' ')+' · proxied '+(r.proxied?r.proxied.bhaptics:0)):('off'+(bhErr?' ('+bhErr.error+')':''));
+    $('ingLhMeta').textContent=lh.bound?('listening 127.0.0.1:'+lh.port+' -> phone UDP :'+lh.phone_port+' · forwarded '+lh.forwarded+(lh.dropped?(' · dropped '+lh.dropped):'')):(r.route==='librehaptics'?'idle (LibreHaptics route owns :'+lh.port+')':('off'+(lh.error?' ('+lh.error+')':'')));
+  }
   if(state.manual && state.manual.ip && !$('manualIp').value) $('manualIp').value = state.manual.ip;
   const pt = state.phone_telemetry;
   $('chain').textContent = t ? ('PC relay → ' + t.name + ' · ' + (pt ? ('phone v' + (pt.phoneVersion || '?') + ' · vest ' + (pt.vestConnected ? 'connected' : 'disconnected') + (pt.batteryPct > 0 ? ' ' + pt.batteryPct + '%' : '') + (pt.releasedToPc ? ' · RELEASED TO PC' : '') + ' · RTT ' + pt.rttMs + ' ms · ' + state.phone_telemetry_age + ' s ago') : 'no phone telemetry yet (keepalive pending)')) : 'no phone target - pair one below';
@@ -2029,6 +2343,14 @@ $('duration').addEventListener('input',e=>$('durVal').textContent=e.target.value
 document.querySelectorAll('[data-pattern]').forEach(b=>b.addEventListener('click',()=>sendTest(b.dataset.pattern)));
 $('stopBtn').addEventListener('click',()=>sendTest('stop'));
 $('routeBtn').onclick=()=>api('/api/route',{route:$('routeSel').value}).then(r=>{state=r;render();setStatus('ctlStatus','Route pinned','ok');}).catch(e=>setStatus('ctlStatus',e.message,'err'));
+function setIngress(name, enabled){
+  api('/api/ingress',{name, enabled}).then(r=>{state=r;render();setStatus('ingStatus', name+(enabled?' enabled':' disabled'),'ok');}).catch(e=>{setStatus('ingStatus',e.message,'err');refresh();});
+}
+$('ingTg').onchange=e=>setIngress('truegear', e.target.checked);
+$('ingBh').onchange=e=>setIngress('bhaptics', e.target.checked);
+$('ingLh').onchange=e=>setIngress('lh_udp', e.target.checked);
+$('bhTest').onclick=()=>{ setStatus('testStatus','bHaptics WS test...',''); api('/api/test_bhaptics',{}).then(r=>setStatus('testStatus', r.ok?('OK: '+(r.detail||'')):('failed: '+(r.detail||'')), r.ok?'ok':'err')).catch(e=>setStatus('testStatus',e.message,'err')); };
+$('lhTest').onclick=()=>{ setStatus('testStatus','LH UDP test...',''); api('/api/test_lh',{}).then(r=>setStatus('testStatus', r.ok?('OK: '+(r.detail||'')):('failed: '+(r.detail||'')), r.ok?'ok':'err')).catch(e=>setStatus('testStatus',e.message,'err')); };
 $('manualBtn').onclick=()=>api('/api/manual',{ip:$('manualIp').value}).then(r=>{state=r;render();setStatus('ctlStatus','Manual IP active','ok');}).catch(e=>setStatus('ctlStatus',e.message,'err'));
 $('manualClear').onclick=()=>api('/api/manual_clear',{}).then(r=>{state=r;render();setStatus('ctlStatus','Manual IP cleared','ok');}).catch(e=>setStatus('ctlStatus',e.message,'err'));
 $('releaseBtn').onclick=()=>{ if(!confirm('Disconnect the phone from the vest and disable phone auto-connect so this PC can connect BLE directly?')) return; setStatus('ctlStatus','releasing...',''); api('/api/release',{}).then(r=>{setStatus('ctlStatus','Released to PC: '+r.detail,'ok'); refresh();}).catch(e=>setStatus('ctlStatus',e.message,'err')); };
@@ -2143,6 +2465,65 @@ class UiHandler(http.server.BaseHTTPRequestHandler):
             try:
                 res = ws_send_text(st.listen_port, '{"Method":"stop_all"}')
                 res["phone"] = target["name"]
+            except OSError as exc:
+                res = {"ok": False, "detail": str(exc), "phone": target["name"]}
+            self._json(res, 200 if res.get("ok") else 502)
+            return
+        if path == "/api/ingress":
+            name = str(body.get("name") or "")
+            if name not in ("truegear", "bhaptics", "lh_udp"):
+                self._json({"error": "name must be truegear, bhaptics or lh_udp"}, 400)
+                return
+            enabled = bool(body.get("enabled"))
+            with st.lock:
+                st.ingress[name] = enabled
+                st.save_store_locked()
+                router = getattr(st, "router", None)
+                if router is not None:
+                    router.sync_ingress()
+                st.log(f"[ingress] {name} {'enabled' if enabled else 'disabled'} from web UI")
+            self._json(st.snapshot())
+            return
+        if path == "/api/test_bhaptics":
+            router = getattr(st, "router", None)
+            target = st.resolve_target()
+            if not target:
+                self._json({"ok": False, "detail": "No phone selected or paired"}, 502)
+                return
+            if router is None or not router.bhaptics_port:
+                self._json({"ok": False, "detail": "bHaptics ingress is not configured"}, 502)
+                return
+            payload = json.dumps({"Submit": [{"Type": "dot", "Key": "relay-web-test", "Position": "VestFront",
+                                              "DotPoints": [{"Index": 12, "Intensity": 90}]}]})
+            try:
+                res = ws_send_text(router.bhaptics_port, payload)
+                res["phone"] = target["name"]
+                st.log(f"[test] bHaptics dot -> {target['name']}: {'ok' if res['ok'] else res['detail']}")
+            except OSError as exc:
+                res = {"ok": False, "detail": str(exc), "phone": target["name"]}
+            self._json(res, 200 if res.get("ok") else 502)
+            return
+        if path == "/api/test_lh":
+            router = getattr(st, "router", None)
+            target = st.resolve_target()
+            if not target:
+                self._json({"ok": False, "detail": "No phone selected or paired"}, 502)
+                return
+            if router is None or router.route() != "phone" or not router.lh_udp.bound:
+                self._json({"ok": False, "detail": "LH UDP forwarding is idle (needs the phone route and the lh_udp ingress enabled)"}, 502)
+                return
+            pkt = lh_kinetic_packet((0.0, 0.3, 1.0), energy=0.75, sharpness=0.75, base_freq_hz=180.0,
+                                    decay_ms=220.0, spread_radius=0.25, bus=BUS_CRITICAL_IMPACT, zone=ZONE_TORSO,
+                                    flags=FLAG_ACTIVE_BRAKING, effect_hash=0)
+            try:
+                snd = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                try:
+                    snd.sendto(pkt, ("127.0.0.1", st.lh_udp_port))
+                finally:
+                    snd.close()
+                res = {"ok": True, "phone": target["name"],
+                       "detail": f"LH pulse sent to 127.0.0.1:{st.lh_udp_port} -> {target['name']} UDP :{st.phone_udp_port}"}
+                st.log(f"[test] LH UDP pulse -> {target['name']}: sent")
             except OSError as exc:
                 res = {"ok": False, "detail": str(exc), "phone": target["name"]}
             self._json(res, 200 if res.get("ok") else 502)
@@ -2312,7 +2693,8 @@ def main() -> None:
     ap.add_argument("--store", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "pairing.json"),
                     help="paired phones store (default pairing.json next to this script)")
     ap.add_argument("--udp", action="store_true",
-                    help="legacy: also forward LH_EventPacket UDP ABI 19800 (phone UDP ingress is loopback-only now)")
+                    help="obsolete: LH UDP ingress forwarding (19800 -> phone, keyed) is now automatic on the phone route; "
+                         "toggle it in the web UI / config store")
     ap.add_argument("--udp-port", type=int, default=LH_UDP_ABI_PORT, help="UDP port on both ends (default 19800)")
     ap.add_argument("--route", choices=["auto", "phone", "librehaptics"], default="auto",
                     help="auto: if the LibreHaptics desktop app runs, map events to LH_EventPacket UDP (unified ingress); "
@@ -2322,6 +2704,8 @@ def main() -> None:
                     help=f"LibreHaptics UDP ingress port (default {LH_UDP_PORT})")
     ap.add_argument("--bhaptics-port", type=int, default=BHAPTICS_PORT,
                     help=f"bHaptics SDK1 WebSocket ingress port to open on 127.0.0.1 (default {BHAPTICS_PORT}, 0 off)")
+    ap.add_argument("--bhaptics-secondary-port", type=int, default=BHAPTICS_SECONDARY_PORT,
+                    help=f"bHaptics secondary WebSocket port (default {BHAPTICS_SECONDARY_PORT}, 0 off)")
     ap.add_argument("--bhaptics-legacy-port", type=int, default=BHAPTICS_LEGACY_PORT,
                     help=f"bHaptics legacy WebSocket port (default {BHAPTICS_LEGACY_PORT}, 0 off)")
     ap.add_argument("--prefer-ipv6", action="store_true",
@@ -2340,18 +2724,21 @@ def main() -> None:
     state = RelayState(args.store, args.listen_port, args.phone_port, args.ui_port,
                        args.discovery_port, args.control_port, manual_phone, manual_key, args.prefer_ipv6)
     state.phone_grace_seconds = args.phone_grace_seconds
+    state.lh_udp_port = args.udp_port
+    state.phone_udp_port = args.udp_port
     if state.paired:
         state.log(f"loaded {len(state.paired)} paired phone(s) from {os.path.basename(args.store)}")
 
     router = UnifiedRouter(state, args.route, args.lh_host, args.lh_port,
                            args.bhaptics_port if args.bhaptics_port != 0 else None,
+                           args.bhaptics_secondary_port if args.bhaptics_secondary_port != 0 else None,
                            args.bhaptics_legacy_port if args.bhaptics_legacy_port else None,
                            args.listen_port)
     state.router = router
+    router.start()
     if args.route == "auto" and state.route_pref in ("phone", "librehaptics"):
         router.route_setting = state.route_pref
         state.log(f"[route] restored pinned route from store: {state.route_pref}")
-    router.start()
     if args.route != "auto":
         state.log(f"[route] forced route: {args.route}")
 
@@ -2362,11 +2749,14 @@ def main() -> None:
     if not args.no_ui:
         start_ui(state)
     if args.udp:
-        if manual_phone:
-            threading.Thread(target=serve_udp, args=(manual_phone, args.udp_port, args.udp_port), daemon=True).start()
-        else:
-            print("[udp] --udp ignored: no fixed phone target (phone UDP ingress is loopback-only anyway)", flush=True)
-    serve_relay(state)
+        print("[relay] note: --udp is obsolete - LH UDP 19800 forwarding is managed by the ingress settings "
+              "(default ON, phone route only; toggle in the web UI)", flush=True)
+    print(f"[relay] ready: TrueGear ws :{args.listen_port}, bHaptics ws :{router.bhaptics_port}/:{router.bhaptics_secondary_port}/:{router.bhaptics_legacy_port}, "
+          f"LH UDP :{args.udp_port} (phone route) - Ctrl+C to stop", flush=True)
+    try:
+        threading.Event().wait()
+    except KeyboardInterrupt:
+        print("\n[relay] shutting down", flush=True)
 
 
 if __name__ == "__main__":

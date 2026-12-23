@@ -696,7 +696,7 @@ public sealed class LoomForegroundService : Service
         }
     }
 
-    /// <summary>Pairing accepted on the phone: persist the exchanged key and rebind the TrueGear ingress with it.</summary>
+    /// <summary>Pairing accepted on the phone: persist the exchanged key and rebind the LAN ingresses (TrueGear, bHaptics, LH UDP) with it.</summary>
     private void OnRelayKeyEstablished(string key)
     {
         try

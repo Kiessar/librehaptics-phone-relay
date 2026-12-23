@@ -3,10 +3,8 @@ using System.Net;
 using System.Net.Sockets;
 using System.Net.WebSockets;
 using System.Numerics;
-using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
-using System.Text.RegularExpressions;
 using LibreHaptics.Common.ABI;
 using LibreHaptics.HAL;
 using LibreHaptics.Loom.HVBAP;
@@ -24,10 +22,7 @@ public sealed class VirtualTrueGearServer : IDisposable
 {
     public const int DefaultPort = TrueGearProtocol.DefaultPort; // 18233
     public const string DefaultPath = TrueGearProtocol.DefaultPath; // /v1/tact/
-    private const string WebSocketMagicGuid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-    private const int MaxHttpHeaderBytes = 16 * 1024;
     private const int MaxWebSocketMessageBytes = 1024 * 1024;
-    private static readonly TimeSpan HttpHeaderReadTimeout = TimeSpan.FromSeconds(5);
 
     private readonly LoomLiteEngine _engine;
     private readonly int _listenPort;
@@ -174,29 +169,23 @@ public sealed class VirtualTrueGearServer : IDisposable
             using (client)
             {
                 using var stream = client.GetStream();
-                string headers = await ReadHttpHeadersAsync(stream, ct).ConfigureAwait(false);
+                string headers = await IngressSecurity.ReadHttpHeadersAsync(stream, ct).ConfigureAwait(false);
                 if (string.IsNullOrEmpty(headers)) return;
 
                 // LAN (non-loopback) clients must present the shared access key; loopback clients
                 // (phone TEST view, local mods) are always allowed.
                 bool isLoopback = client.Client.RemoteEndPoint is IPEndPoint remoteEp
-                                  && IsLoopbackAddress(remoteEp.Address);
-                if (!IsAuthorizedRequest(headers, isLoopback))
+                                  && IngressSecurity.IsLoopback(remoteEp.Address);
+                if (!IngressSecurity.IsAuthorizedHttp(headers, isLoopback, _accessKey))
                 {
                     RejectedUnauthorizedCount++;
-                    byte[] denied = Encoding.ASCII.GetBytes(
-                        "HTTP/1.1 401 Unauthorized\r\n" +
-                        "Content-Type: text/plain\r\n" +
-                        "Content-Length: 26\r\n" +
-                        "Connection: close\r\n\r\n" +
-                        "LAN key required for relay");
-                    await stream.WriteAsync(denied, ct).ConfigureAwait(false);
+                    await stream.WriteAsync(IngressSecurity.UnauthorizedHttpResponseBytes(), ct).ConfigureAwait(false);
                     return;
                 }
 
-                if (TryExtractWebSocketKey(headers, out string wsKey))
+                if (IngressSecurity.TryExtractWebSocketKey(headers, out string wsKey))
                 {
-                    string accept = ComputeWebSocketAccept(wsKey);
+                    string accept = IngressSecurity.ComputeWebSocketAccept(wsKey);
                     string handshake =
                         "HTTP/1.1 101 Switching Protocols\r\n" +
                         "Connection: Upgrade\r\n" +
@@ -612,85 +601,6 @@ public sealed class VirtualTrueGearServer : IDisposable
             flags: LH_Flags.ActiveBraking);
     }
 
-    private static async Task<string> ReadHttpHeadersAsync(NetworkStream stream, CancellationToken ct)
-    {
-        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeoutCts.CancelAfter(HttpHeaderReadTimeout);
-
-        var sb = new StringBuilder();
-        var buf = new byte[1024];
-        int totalRead = 0;
-        while (!timeoutCts.IsCancellationRequested)
-        {
-            int read = await stream.ReadAsync(buf, timeoutCts.Token).ConfigureAwait(false);
-            if (read == 0) break;
-            totalRead += read;
-            if (totalRead > MaxHttpHeaderBytes)
-                return string.Empty;
-
-            sb.Append(Encoding.ASCII.GetString(buf, 0, read));
-            if (sb.ToString().Contains("\r\n\r\n", StringComparison.Ordinal))
-                break;
-        }
-        return sb.ToString();
-    }
-
-    private static bool TryExtractWebSocketKey(string headers, out string key)
-    {
-        var match = Regex.Match(headers, @"Sec-WebSocket-Key:\s*(.+)", RegexOptions.IgnoreCase);
-        if (match.Success)
-        {
-            key = match.Groups[1].Value.Trim();
-            return true;
-        }
-        key = string.Empty;
-        return false;
-    }
-
-    /// <summary>
-    /// Loopback check for a dual-stack listener: IPv4 loopback arrives as ::ffff:127.0.0.1 on the
-    /// IPv6 socket, so map v4-mapped addresses back before IsLoopback.
-    /// </summary>
-    private static bool IsLoopbackAddress(IPAddress address)
-    {
-        if (address.IsIPv4MappedToIPv6) address = address.MapToIPv4();
-        return IPAddress.IsLoopback(address);
-    }
-
-    /// <summary>
-    /// True when the request may reach the emulator: loopback is always allowed; any other address
-    /// requires a configured access key matching the X-LH-Key header or ?key= query parameter.
-    /// </summary>
-    private bool IsAuthorizedRequest(string headers, bool isLoopback)
-    {
-        if (isLoopback) return true;
-        if (_accessKey is null) return true; // key gate disabled (non-phone builds: upstream behaviour)
-        if (_accessKey.Length == 0) return false; // phone mode without a configured key: fail closed
-
-        string? provided = null;
-        var headerMatch = Regex.Match(headers, @"\r\nX-LH-Key:\s*([^\r\n]+)", RegexOptions.IgnoreCase);
-        if (headerMatch.Success)
-        {
-            provided = headerMatch.Groups[1].Value.Trim();
-        }
-        else
-        {
-            var queryMatch = Regex.Match(headers, @"^[A-Z]+\s+\S*[?&]key=([^&\s]+)", RegexOptions.IgnoreCase);
-            if (queryMatch.Success)
-                provided = Uri.UnescapeDataString(queryMatch.Groups[1].Value);
-        }
-        if (string.IsNullOrEmpty(provided)) return false;
-
-        byte[] a = Encoding.UTF8.GetBytes(provided);
-        byte[] b = Encoding.UTF8.GetBytes(_accessKey);
-        return a.Length == b.Length && CryptographicOperations.FixedTimeEquals(a, b);
-    }
-
-    private static string ComputeWebSocketAccept(string key)
-    {
-        byte[] hash = SHA1.HashData(Encoding.UTF8.GetBytes(key + WebSocketMagicGuid));
-        return Convert.ToBase64String(hash);
-    }
 
     private static string? TryGetString(JsonElement el, string name) =>
         el.TryGetProperty(name, out var prop) && prop.ValueKind == JsonValueKind.String ? prop.GetString() : null;
